@@ -33,6 +33,7 @@ namespace DeliriumRavenfield.Core
         public int BracingVehicleIndex { get; set; } = -1;
         public float BraceTimeLeft { get; set; }
         public string LastRigReport { get; private set; } = "";
+        public string LastTakeoverReason { get; private set; } = "";
         public float DyingStaggerElapsed => dyingStaggerElapsed;
         public int DyingWoundPart => dyingWoundPart;
         public int DyingFollowUpHits => dyingFollowUpHits;
@@ -120,14 +121,19 @@ namespace DeliriumRavenfield.Core
         private float staggerElapsed;
         private float pendingWoundedTransitionTimer;
         private bool aliveLeanArmed;
+        private bool aliveLeanStopSent;
         private Vector3 aliveStaggerDir = Vector3.forward;
         private float aliveLeanAmount = 0.55f;
+        private float aliveLeanDuration = 0.45f;
         private float settledElapsed;
         private float fallenElapsed;
         private float fallenStillElapsed;
+        private float fallenGroundedElapsed;
+        private float fallenLedgeHangElapsed;
         private Vector3 fallenAnchorPos;
         private float fallenAnchorElapsed;
         private bool fallenTaskStopped;
+        private bool fallenCatchFallSent;
         private float deadStillElapsed;
         private float deadElapsed;
         private bool deadRelaxed;
@@ -178,6 +184,7 @@ namespace DeliriumRavenfield.Core
         private float lastAppliedMuscleStrength = -1f;
         private Vector3 surrenderAnchorPos;
         private float woundedCrawlSyncTimer;
+        private float woundedGroundSettledElapsed;
         private readonly byte[] feedbackBuf = new byte[64];
         private Transform[] animatedBones;
         private float[] incomingBuf;
@@ -215,10 +222,16 @@ namespace DeliriumRavenfield.Core
         // Downed random roll: aim & shoot (supine sit-up / prone push-up) vs natural ground writhing/clutching
         private bool downedFightBackRolled;
         private bool downedFightBackActive;
+        private bool downedFightBackClutchLeft;
         private float downedFightBackElapsed;
         private int downedFightBackMaxBursts;
         private float downedWritheDuration;
+        private float downedWritheHunch;
+        private float downedWritheSide;
+        private int downedWritheStyle;
         private bool activeFallenBehaviorActive;
+        // Standing stagger / dying stagger defiant fight-back ("ฮึดสู้": left arm clutches wound + right arm aims & shoots back)
+        private bool staggerDefiantFightBack;
 
         // Subtle downed chest breathing animation (localScale on Chest/UpperChest bones)
         private int[] chestBoneIndices;
@@ -373,9 +386,13 @@ namespace DeliriumRavenfield.Core
                 settledElapsed = 0f;
                 fallenElapsed = 0f;
                 fallenStillElapsed = 0f;
+                fallenGroundedElapsed = 0f;
+                fallenLedgeHangElapsed = 0f;
+                woundedGroundSettledElapsed = 0f;
                 fallenAnchorPos = hips != null ? hips.position : Actor.transform.position;
                 fallenAnchorElapsed = 0f;
                 fallenTaskStopped = false;
+                fallenCatchFallSent = false;
                 deadStillElapsed = 0f;
                 deadElapsed = 0f;
                 deadRelaxed = false;
@@ -385,6 +402,7 @@ namespace DeliriumRavenfield.Core
                 ResetDyingStaggerState();
                 ResetDeathAgonyState();
                 ResetDownedFightBackState();
+                staggerDefiantFightBack = false;
                 blindFireForcesFall = false;
                 blindFireTriggeredThisStagger = false;
                 burstImpulseUsed = 0f;
@@ -427,7 +445,7 @@ namespace DeliriumRavenfield.Core
                 }
 
                 if (config.DebugLog.Value)
-                    Plugin.Log.LogInfo($"[Delirium] Takeover {Actor.name} -> {Phase} (skin={rigBuild.SkinKey}, bones={bones.Length}, scale={scale:F2})");
+                    Plugin.Log.LogInfo($"[Delirium] Takeover {Actor.name} -> {Phase} (src={LastTakeoverReason}, skin={rigBuild.SkinKey}, bones={bones.Length}, scale={scale:F2})");
 
                 return true;
             }
@@ -641,9 +659,9 @@ namespace DeliriumRavenfield.Core
 
             ApplyEnvironmentReactionsBitmask(enabled: true);
 
-            // Keep Playroom-authentic shockSpin torso whip on rapid hits while preventing upward corpse launches
-            nm_agent_set_override(Agent, "shot", "shockSpinMax", 52f);
-            nm_agent_set_override(Agent, "shot", "shockSpinMin", 16f);
+            // Keep GTA IV / RDR2-authentic shockSpin torso twist on hard hits without wild helicopter spins or upward pops
+            nm_agent_set_override(Agent, "shot", "shockSpinMax", 36f);
+            nm_agent_set_override(Agent, "shot", "shockSpinMin", 12f);
             nm_agent_set_override(Agent, "shot", "shockSpinLiftForceMult", 0f);
 
             string rawOverrides = config.Overrides.Value;
@@ -686,6 +704,7 @@ namespace DeliriumRavenfield.Core
 
         public void ApplyShot(DamageInfo info, bool fatal, bool alreadyDeadCorpse = false)
         {
+            LastTakeoverReason = fatal ? "Shot(fatal)" : "Shot";
             if (IsSyncLockstepControlled && Plugin.PlayroomSync != null && Plugin.PlayroomSync.IsConnected)
             {
                 Plugin.PlayroomSync.ForwardShot(this, info, fatal, null, HealthState);
@@ -708,17 +727,28 @@ namespace DeliriumRavenfield.Core
 
             if (!EnsureTakenOver(startBalanced: wantBalancedTakeover, alreadyFallen: wasAlreadyDead || Actor.fallenOver)) return;
 
-            var shot = WeaponForceNormalizer.NormalizeShot(info, config, -Actor.transform.forward);
+            // Release any active partial-ragdoll keyframe BEFORE applying shot impulses so pinned legs never fight or slingshot
+            if (partialKeyframeActive || Phase == RagdollPhase.WoundedStanding)
+            {
+                ClearPartialKeyframe();
+                StopActiveWoundedBehavior();
+                ClampExcessRagdollVelocity(maxHorizSpeed: 3.2f, maxUpSpeed: 0.45f);
+                if (!fatal && !wasAlreadyDead && Phase == RagdollPhase.WoundedStanding)
+                    Phase = RagdollPhase.ActiveStagger;
+            }
+
             Vector3 point = info.point;
             if (point == Vector3.zero && hips != null)
                 point = hips.position + Vector3.up * 0.25f;
+            var shot = WeaponForceNormalizer.NormalizeShot(info, config, ResolveShotFallbackDirection(info, point));
 
             int part = nm_agent_nearest_part(Agent, ToNmVec(point));
             if (part < 0 || part >= 21) part = 10; // default chest
             if (info.isCriticalHit) part = 12; // head
+            Vector3 safePoint = ClampPointToLivePart(part, point);
 
             float now = Time.time;
-            if (now - lastShotHitTime < 0.14f)
+            if (now - lastShotHitTime < 0.16f)
                 consecutiveRapidHits++;
             else
                 consecutiveRapidHits = 1;
@@ -734,15 +764,15 @@ namespace DeliriumRavenfield.Core
             }
             lastShotHitTime = now;
 
-            // Gentle attenuation during sustained high-ROF spray so every round still visibly punches & whips like Playroom
+            // Gentle attenuation only under extreme rapid fire so every round still visibly shoves the body along the bullet path!
             float rapidScale = consecutiveRapidHits <= 1
                 ? 1f
-                : Mathf.Lerp(0.95f, 0.72f, Mathf.Clamp01((consecutiveRapidHits - 1) / 8f));
+                : Mathf.Lerp(0.94f, 0.78f, Mathf.Clamp01((consecutiveRapidHits - 1) / 6f));
 
             // Case 1: Follow-up bullet hitting a bot mid-DyingStagger (double-tap / finishing shots)
             if (wasInDyingStagger)
             {
-                ApplyDyingFollowUpShot(shot, part, point, info.isCriticalHit, rapidScale);
+                ApplyDyingFollowUpShot(shot, part, safePoint, info.isCriticalHit, rapidScale);
                 return;
             }
 
@@ -760,11 +790,11 @@ namespace DeliriumRavenfield.Core
                     CancelDeathAgonyAndGoLimp();
                 }
 
-                EmitImpactBlood(point, shot.Direction, heavy: true);
+                EmitImpactBlood(safePoint, shot.Direction, heavy: true);
 
-                float corpseDesired = shot.TotalImpulse * (wasFrozen ? 0.62f : 0.48f) * rapidScale;
+                float corpseDesired = shot.TotalImpulse * (wasFrozen ? 0.82f : 0.74f) * rapidScale;
                 float corpseBudgeted = ConsumeBurstBudget(corpseDesired);
-                ApplyNaturalDistributedImpulse(part, point, shot.Direction, corpseBudgeted, out float cLocal, out float cTorso);
+                ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, corpseBudgeted, out float cLocal, out float cTorso);
                 WeaponForceNormalizer.RecordTelemetry(shot, corpseBudgeted, cLocal, cTorso, part);
                 deadStillElapsed = 0f;
                 deadAnchorElapsed = 0f;
@@ -778,21 +808,30 @@ namespace DeliriumRavenfield.Core
                 bool canDyingStagger = ShouldEnterDyingStagger(part, info.isCriticalHit, isExplosion: false, wasStandingBeforeShot);
                 if (canDyingStagger)
                 {
-                    StartDyingStagger(shot, part, point, rapidScale);
+                    StartDyingStagger(shot, part, safePoint, rapidScale);
                     return;
                 }
 
                 // Instant-kill fatal shot (headshots, already fallen, or chance miss):
-                // Relax joints FIRST using holdPose=true so bullet impulse whips the head/torso cleanly.
+                // Buckle legs immediately and fold upper body with heavy natural joint damping (GTA IV / RDR2 weight).
                 MarkDead(keepEntryBlend: true);
-                StartNaturalDeathCollapse();
-                ScheduleDeathAgonyIfEligible(part, info.isCriticalHit, isExplosion: false);
+                if (info.isCriticalHit || part == 12)
+                {
+                    StartHeadshotKneeBuckleCollapse(shot.Direction);
+                    deadRelaxed = true;
+                    ResetDeathAgonyState();
+                }
+                else
+                {
+                    StartNaturalDeathCollapse();
+                    ScheduleDeathAgonyIfEligible(part, info.isCriticalHit, isExplosion: false);
+                }
                 TryTriggerReflexBlindFire(isDeathShot: true);
 
-                float fatalBoost = Mathf.Lerp(1.0f, 1.35f, shot.Power01);
+                float fatalBoost = Mathf.Lerp(0.84f, 1.08f, shot.Power01);
                 float fatalDesired = shot.TotalImpulse * fatalBoost * rapidScale;
                 float fatalBudgeted = ConsumeBurstBudget(fatalDesired);
-                ApplyNaturalDistributedImpulse(part, point, shot.Direction, fatalBudgeted, out float fLocal, out float fTorso);
+                ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, fatalBudgeted, out float fLocal, out float fTorso);
                 WeaponForceNormalizer.RecordTelemetry(shot, fatalBudgeted, fLocal, fTorso, part);
                 return;
             }
@@ -801,23 +840,52 @@ namespace DeliriumRavenfield.Core
             nm_agent_set_dead(Agent, 0);
 
             float hpRatio = Mathf.Clamp01(Actor.health / Mathf.Max(Actor.maxHealth, 1f));
-            bool isStandingAlive = Phase != RagdollPhase.ActiveFallen && !Actor.fallenOver && Actor.balance > 0f;
+            bool isStandingAlive = Phase != RagdollPhase.ActiveFallen && !Actor.fallenOver && Actor.balance > 0f && nm_agent_has_fallen(Agent) == 0;
 
-            // Scale alive standing push dynamically with gun power so light guns force a crisp step-back and rifles/shotguns stagger hard
+            // Scale alive standing push dynamically with gun power; keep a solid push floor on EVERY standing hit so repeated
+            // shots visibly drive the body backward along the bullet direction instead of absorbing into balance stiffness!
             float aliveScale = Mathf.Lerp(
-                config.AliveShotPushScale.Value,
-                Mathf.Min(config.AliveShotPushScale.Value * 1.45f, 1.25f),
+                Mathf.Max(config.AliveShotPushScale.Value, 0.78f),
+                Mathf.Min(Mathf.Max(config.AliveShotPushScale.Value, 0.78f) * 1.32f, 1.28f),
                 shot.Power01);
-            float desiredImpulse = (isStandingAlive
-                ? Mathf.Max(shot.TotalImpulse * aliveScale, Mathf.Lerp(32f, 64f, shot.Power01) * config.ShotForceScale.Value)
-                : shot.TotalImpulse) * rapidScale;
+            float baseAliveImp = shot.TotalImpulse * aliveScale;
+            if (isStandingAlive)
+                baseAliveImp = Mathf.Max(baseAliveImp, Mathf.Lerp(32f, 58f, shot.Power01) * config.ShotForceScale.Value);
+            float desiredImpulse = (isStandingAlive ? baseAliveImp : shot.TotalImpulse * 0.88f) * rapidScale;
 
-            // Apply sliding burst budget (protects against multi-pellet shotguns & rapid-fire modded guns)
+            // Apply sliding burst budget (protects against multi-pellet shotguns & extreme modded guns)
             float budgetedImpulse = ConsumeBurstBudget(desiredImpulse);
 
-            // Distribute impulse by hit zone so upper-body hits tilt/lean the torso cleanly in the bullet direction
-            ApplyNaturalDistributedImpulse(part, point, shot.Direction, budgetedImpulse, out float localImp, out float torsoImp);
+            // Brake opposing sprint velocity ONLY on the initial hit against a running bot (centered COM impulse, never kicking grounded feet!)
+            if (isStandingAlive && consecutiveAliveHits <= 1)
+                BrakeCounterRunningVelocity(shot.Direction, shot.Power01);
+
+            // Distribute impulse by hit zone so standing shots drive BOTH localized hit-whip AND coherent COM pushback along bullet direction
+            ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, budgetedImpulse, out float localImp, out float torsoImp, standingAlive: isStandingAlive);
             WeaponForceNormalizer.RecordTelemetry(shot, budgetedImpulse, localImp, torsoImp, part);
+
+            // Consecutive hits progressively amplify backward stagger lean and drop upright resistance so repeated shots push them back naturally
+            float followUpLeanBoost = 1f + 0.09f * Mathf.Min(Mathf.Max(consecutiveAliveHits - 1, 0), 3);
+            Vector3 staggerDir = ComputeShotStaggerDirection(shot.Direction, part);
+            float targetLeanAmount = Mathf.Clamp(Mathf.Lerp(0.30f, 0.64f, shot.Power01) * followUpLeanBoost, 0.28f, 0.72f);
+
+            // Roll defiant fight-back ("ฮึดสู้": clutch wound with left hand, brace upright, visibly raise & aim right gun arm)
+            bool suppressCombat = Plugin.LodManager != null && Plugin.LodManager.IsSuppressingWoundedCombat(Actor);
+            if (isStandingAlive && !IsPlayer && !suppressCombat && !blindFireActive &&
+                (HealthState == null || !HealthState.RightArmRuined) && woundedCombat.HasUsableFirearm())
+            {
+                if (consecutiveAliveHits <= 1)
+                {
+                    float chance = (HealthState != null && (HealthState.WoundedPostureStyle == 0 || HealthState.WoundedPostureStyle == 4)) ? 0.65f : 0.45f;
+                    staggerDefiantFightBack = UnityEngine.Random.value <= chance;
+                    if (staggerDefiantFightBack)
+                        woundedCombat.Reset();
+                }
+            }
+            else if (!isStandingAlive)
+            {
+                staggerDefiantFightBack = false;
+            }
 
             // Delirium shottask.rs health thresholds:
             //   >= 100 : stayUpright + reachForWound + stagger/step to keep balance
@@ -828,35 +896,46 @@ namespace DeliriumRavenfield.Core
             if (isStandingAlive && hpRatio > 0.25f && consecutiveAliveHits < 4)
             {
                 nmHealth = Mathf.Lerp(118f, 195f, hpRatio);
-                // Scale lean amount, torso yield, and spine pain directly with gun power so light vs heavy guns
-                // produce clearly different body lean & stumble reactions!
                 float pwr = shot.Power01;
-                nm_agent_set_override(Agent, "leanInDirection", "leanAmount", Mathf.Lerp(0.25f, 1.15f, pwr));
-                nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(11.2f, 7.2f, pwr));
-                nm_agent_set_override(Agent, "stayUpright", "stiffness", Mathf.Lerp(5.5f, 1.7f, pwr));
-                nm_agent_set_override(Agent, "shot", "spinePainMultiplier", Mathf.Lerp(0.9f, 2.7f, pwr));
+                float uprightFatigue = Mathf.Lerp(1f, 0.35f, Mathf.Clamp01((consecutiveAliveHits - 1) / 3f));
+                nm_agent_set_override(Agent, "leanInDirection", "leanAmount", targetLeanAmount);
+                nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(10.2f, 6.8f, pwr) * Mathf.Lerp(1f, 0.80f, 1f - uprightFatigue));
+                nm_agent_set_override(Agent, "stayUpright", "stiffness", Mathf.Lerp(3.6f, 1.2f, pwr) * uprightFatigue);
+                nm_agent_set_override(Agent, "shot", "noReachRight", staggerDefiantFightBack ? 1f : 0f);
+                nm_agent_set_override(Agent, "shot", "useHeadLook", staggerDefiantFightBack ? 1f : 0f);
+                float spinePain = staggerDefiantFightBack
+                    ? -UnityEngine.Random.Range(0.55f, 1.05f)
+                    : RollSignedSpinePainMultiplier(part, shot.Direction, pwr, isDyingStagger: false);
+                nm_agent_set_override(Agent, "shot", "spinePainMultiplier", spinePain);
             }
             else
             {
                 // Sustained burst (4+ hits) or low HP / broken balance: drops with catchFall while staying alive
                 nmHealth = 82f;
+                staggerDefiantFightBack = false;
+                nm_agent_set_override(Agent, "shot", "noReachRight", 0f);
             }
 
             // Batch only same-frame multi-pellet shotgun hits (35ms), so every SMG/AR/LMG round fires ShotTask::next_hit!
             if (now - lastShotTaskTime >= 0.035f)
             {
                 lastShotTaskTime = now;
-                nm_agent_task_shot_force(Agent, WorldEntry.World, weaponSet, part, ToNmVec(point), ToNmVec(shot.Direction), nmHealth, shot.TaskForce);
+                nm_agent_task_shot_force(Agent, WorldEntry.World, weaponSet, part, ToNmVec(safePoint), ToNmVec(shot.Direction), nmHealth, shot.TaskForce);
                 nm_agent_set_dead(Agent, 0);
+                // Immediately overwrite shottask's `hit.vel + d` lean vector with our clean bullet stagger direction
+                if (isStandingAlive)
+                    SendCleanLeanInDirection(staggerDir, targetLeanAmount);
             }
             ApplyLimbInjuryIfApplicable(part, Mathf.Lerp(0.18f, 0.42f, shot.Power01));
 
             staggerElapsed = 0f;
             settledElapsed = 0f;
-            aliveLeanArmed = false;
-            aliveStaggerDir = shot.Direction;
-            aliveLeanAmount = Mathf.Lerp(0.42f, 0.95f, shot.Power01);
-            if (isStandingAlive && !blindFireActive)
+            aliveLeanArmed = !isStandingAlive;
+            aliveLeanStopSent = !isStandingAlive;
+            aliveStaggerDir = staggerDir;
+            aliveLeanAmount = targetLeanAmount;
+            aliveLeanDuration = Mathf.Lerp(0.32f, 0.56f, shot.Power01);
+            if (isStandingAlive && !blindFireActive && !staggerDefiantFightBack)
             {
                 TryTriggerReflexBlindFire(isDeathShot: false);
             }
@@ -876,6 +955,7 @@ namespace DeliriumRavenfield.Core
 
         public void ApplyLocationalShot(DamageInfo info, HitOutcome outcome, BodyHealthState health)
         {
+            LastTakeoverReason = $"LocShot({outcome.Zone},L={outcome.Lethal})";
             if (Actor == null || health == null) return;
             HealthState = health;
 
@@ -897,12 +977,12 @@ namespace DeliriumRavenfield.Core
                                          Phase != RagdollPhase.DeadSimulating &&
                                          Phase != RagdollPhase.DeadFrozen;
 
-            var shot = WeaponForceNormalizer.NormalizeShot(info, config, -Actor.transform.forward);
             Vector3 point = info.point;
             if (point == Vector3.zero)
                 point = hips != null ? hips.position + Vector3.up * 0.25f : Actor.CenterPosition();
+            var shot = WeaponForceNormalizer.NormalizeShot(info, config, ResolveShotFallbackDirection(info, point));
 
-            // 1. Instant Headshot Kill -> immediate limp collapse, NO dying stagger, NO agony!
+            // 1. Instant Headshot Kill -> heavy knee-buckle crumple, NO dying stagger, NO agony!
             if (outcome.InstantHeadshot || outcome.Condition == WoundedCondition.DeadHeadshot)
             {
                 if (!EnsureTakenOver(startBalanced: false, alreadyFallen: true)) return;
@@ -913,13 +993,13 @@ namespace DeliriumRavenfield.Core
                 EmitImpactBlood(point, shot.Direction, heavy: true);
 
                 MarkDead(keepEntryBlend: true, keepEnvReactions: false);
-                StartNaturalDeathCollapse();
-                GoFullyLimp();
+                StartHeadshotKneeBuckleCollapse(shot.Direction);
                 deadRelaxed = true;
                 ResetDeathAgonyState();
 
-                float imp = ConsumeBurstBudget(shot.TotalImpulse * Mathf.Lerp(1.0f, 1.35f, shot.Power01));
-                ApplyNaturalDistributedImpulse(12, point, shot.Direction, imp, out float hLocal, out float hTorso);
+                float imp = ConsumeBurstBudget(shot.TotalImpulse * Mathf.Lerp(0.85f, 1.12f, shot.Power01));
+                Vector3 headSafePt = ClampPointToLivePart(12, point);
+                ApplyNaturalDistributedImpulse(12, headSafePt, shot.Direction, imp, out float hLocal, out float hTorso);
                 WeaponForceNormalizer.RecordTelemetry(shot, imp, hLocal, hTorso, 12);
                 return;
             }
@@ -929,23 +1009,27 @@ namespace DeliriumRavenfield.Core
             {
                 bool wantDyingStagger = outcome.EnterDyingStagger && config.EnableDyingStagger.Value && wasStandingBeforeShot;
                 if (!EnsureTakenOver(startBalanced: wantDyingStagger, alreadyFallen: !wantDyingStagger)) return;
+                bool releasedPin = partialKeyframeActive;
                 ClearPartialKeyframe();
                 woundedCombat.StopPointArm(Agent, WorldEntry.World);
                 woundedCombat.RestoreActorFlags(health);
                 StopActiveWoundedBehavior();
+                if (releasedPin)
+                    ClampExcessRagdollVelocity(maxHorizSpeed: 3.2f, maxUpSpeed: 0.45f);
 
+                Vector3 lethalSafePt = ClampPointToLivePart(outcome.Part, point);
                 if (wantDyingStagger)
                 {
-                    StartDyingStagger(shot, outcome.Part, point, rapidScale: 1f);
+                    StartDyingStagger(shot, outcome.Part, lethalSafePt, rapidScale: 1f);
                 }
                 else
                 {
-                    EmitImpactBlood(point, shot.Direction, heavy: true);
+                    EmitImpactBlood(lethalSafePt, shot.Direction, heavy: true);
                     MarkDead(keepEntryBlend: true, keepEnvReactions: false);
                     StartNaturalDeathCollapse();
                     ScheduleDeathAgonyIfEligible(outcome.Part, isCriticalOrHeadshot: false, isExplosion: false);
-                    float imp = ConsumeBurstBudget(Mathf.Max(shot.TotalImpulse * 1.1f, wasStandingBeforeShot ? 18f : 0f));
-                    ApplyNaturalDistributedImpulse(outcome.Part, point, shot.Direction, imp, out float fLocal, out float fTorso);
+                    float imp = ConsumeBurstBudget(Mathf.Max(shot.TotalImpulse * 1.05f, wasStandingBeforeShot ? 18f : 0f));
+                    ApplyNaturalDistributedImpulse(outcome.Part, lethalSafePt, shot.Direction, imp, out float fLocal, out float fTorso);
                     WeaponForceNormalizer.RecordTelemetry(shot, imp, fLocal, fTorso, outcome.Part);
                 }
                 return;
@@ -963,9 +1047,24 @@ namespace DeliriumRavenfield.Core
 
             nm_agent_set_dead(Agent, 0);
 
+            // Release partial-ragdoll keyframe BEFORE applying follow-up braking/impulses so pinned legs NEVER fight or slingshot!
+            bool wasInWoundedStanding = Phase == RagdollPhase.WoundedStanding || partialKeyframeActive;
+            if (wasInWoundedStanding)
+            {
+                ClearPartialKeyframe();
+                StopActiveWoundedBehavior();
+                ClampExcessRagdollVelocity(maxHorizSpeed: 3.2f, maxUpSpeed: 0.45f);
+                if (!isGroundCondition && !wasGroundPhase)
+                {
+                    Phase = RagdollPhase.ActiveStagger;
+                    SendSimpleMessage("bodyBalance");
+                }
+            }
+
             int part = Mathf.Clamp(outcome.Part, 0, 20);
-            UpdateWoundLocalFromAgent(health, outcome.Zone, part, point, -shot.Direction);
-            EmitImpactBlood(point, shot.Direction, heavy: outcome.NewlyRuined || outcome.Zone == BodyZone.Stomach || outcome.Zone == BodyZone.ChestOther);
+            Vector3 safePoint = ClampPointToLivePart(part, point);
+            UpdateWoundLocalFromAgent(health, outcome.Zone, part, safePoint, -shot.Direction);
+            EmitImpactBlood(safePoint, shot.Direction, heavy: outcome.NewlyRuined || outcome.Zone == BodyZone.Stomach || outcome.Zone == BodyZone.ChestOther);
 
             float now = Time.time;
             if (now - lastShotHitTime < 0.16f)
@@ -980,12 +1079,20 @@ namespace DeliriumRavenfield.Core
 
             float rapidScale = consecutiveRapidHits <= 1
                 ? 1f
-                : Mathf.Lerp(0.95f, 0.72f, Mathf.Clamp01((consecutiveRapidHits - 1) / 8f));
+                : Mathf.Lerp(0.94f, 0.78f, Mathf.Clamp01((consecutiveRapidHits - 1) / 6f));
 
-            // Apply Playroom-style localized bullet impulse so EVERY rapid hit visibly snaps/twists the hit body part
-            float pushScale = isGroundCondition ? 0.65f : Mathf.Lerp(0.78f, 1.10f, shot.Power01);
-            float budgeted = ConsumeBurstBudget(shot.TotalImpulse * pushScale * rapidScale);
-            ApplyNaturalDistributedImpulse(part, point, shot.Direction, budgeted, out float lImp, out float tImp);
+            // Apply punchy bullet impulse: standing shots drive BOTH localized hit-whip AND coherent COM pushback along bullet direction
+            bool standingLocHit = !isGroundCondition && !wasGroundPhase && nm_agent_has_fallen(Agent) == 0;
+            if (standingLocHit && consecutiveAliveHits <= 1)
+                BrakeCounterRunningVelocity(shot.Direction, shot.Power01);
+            float pushScale = (isGroundCondition || wasGroundPhase)
+                ? Mathf.Lerp(0.76f, 0.96f, shot.Power01)
+                : Mathf.Lerp(0.94f, 1.26f, shot.Power01);
+            float rawLocImp = shot.TotalImpulse * pushScale;
+            if (standingLocHit)
+                rawLocImp = Mathf.Max(rawLocImp, Mathf.Lerp(30f, 54f, shot.Power01) * config.ShotForceScale.Value);
+            float budgeted = ConsumeBurstBudget(rawLocImp * rapidScale);
+            ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, budgeted, out float lImp, out float tImp, standingAlive: standingLocHit);
             WeaponForceNormalizer.RecordTelemetry(shot, budgeted, lImp, tImp, part);
 
             // Progressive Playroom-style limb injury accumulation on every limb hit
@@ -994,7 +1101,7 @@ namespace DeliriumRavenfield.Core
             // Physics check for 1-leg ruined: heavy shot or follow-up knock drops hopper cleanly into 1-leg drag crawl!
             if (outcome.Condition == WoundedCondition.HoppingOneLeg)
             {
-                bool wasAlreadyHopping = Phase == RagdollPhase.WoundedStanding && activeWoundedBehavior == "woundedHop";
+                bool wasAlreadyHopping = wasInWoundedStanding && health.LeftLegRuined != health.RightLegRuined && !outcome.NewlyRuined;
                 bool knockedDown = wasGroundPhase || nm_agent_has_fallen(Agent) == 1 ||
                                    (outcome.NewlyRuined && (shot.Power01 >= 0.68f || budgeted >= 48f)) ||
                                    (wasAlreadyHopping && (shot.Power01 >= 0.45f || budgeted >= 34f));
@@ -1005,10 +1112,19 @@ namespace DeliriumRavenfield.Core
                 }
             }
 
-            // Ground & Surrender conditions transition immediately; standing torso/arm/leg hits run full Playroom
-            // ShotTask::next_hit physics stagger during rapid gunfire, then smoothly enter WoundedStanding once fire pauses!
+            // Ground conditions transition immediately; standing surrender shifts anchor along bullet push so repeated shots
+            // visibly shove them back instead of rubber-banding to their old anchor!
+            bool isStandingSurrender = health.Condition == WoundedCondition.Surrendering;
+            if (isStandingSurrender && Phase == RagdollPhase.Surrendering)
+            {
+                Vector3 flatPush = Vector3.ProjectOnPlane(shot.Direction, Vector3.up);
+                if (flatPush.sqrMagnitude > 1e-4f)
+                    surrenderAnchorPos += flatPush.normalized * Mathf.Lerp(0.28f, 0.55f, shot.Power01);
+                return;
+            }
+
             bool mustImmediateTransition =
-                health.Condition == WoundedCondition.Surrendering ||
+                isStandingSurrender ||
                 health.Condition == WoundedCondition.SurrenderingGround ||
                 health.Condition == WoundedCondition.CrawlingOneLeg ||
                 health.Condition == WoundedCondition.CrawlingTwoLegs ||
@@ -1016,20 +1132,34 @@ namespace DeliriumRavenfield.Core
 
             if (mustImmediateTransition)
             {
+                staggerDefiantFightBack = false;
                 pendingWoundedTransitionTimer = 0f;
                 TransitionToWoundedBehavior(health);
                 return;
             }
 
-            // If currently in partial-keyframe WoundedStanding, release legs back to full Delirium physics for the burst!
-            if (Phase == RagdollPhase.WoundedStanding)
+            // Roll defiant fight-back ("ฮึดสู้": left arm clutches wound, torso stays braced upright, right arm raises & aims back!)
+            bool suppressCombat = Plugin.LodManager != null && Plugin.LodManager.IsSuppressingWoundedCombat(Actor);
+            if (standingLocHit && !IsPlayer && !suppressCombat && !health.RightArmRuined && !blindFireActive && woundedCombat.HasUsableFirearm())
             {
-                ClearPartialKeyframe();
-                StopActiveWoundedBehavior();
-                Phase = RagdollPhase.ActiveStagger;
+                if (consecutiveAliveHits <= 1)
+                {
+                    float chance = (health.WoundedPostureStyle == 0 || health.WoundedPostureStyle == 4) ? 0.72f : 0.48f;
+                    staggerDefiantFightBack = UnityEngine.Random.value <= chance;
+                    if (staggerDefiantFightBack)
+                        woundedCombat.Reset();
+                }
+            }
+            else if (!standingLocHit)
+            {
+                staggerDefiantFightBack = false;
             }
 
-            // Drive continuous Playroom ShotTask::next_hit (spinePain, shockSpin, reachForWound, stumbling steps!)
+            // Drive continuous Playroom ShotTask::next_hit with escalating knockback lean & dropping upright resistance on bursts!
+            float followUpLeanBoost = 1f + 0.09f * Mathf.Min(Mathf.Max(consecutiveAliveHits - 1, 0), 3);
+            Vector3 staggerDir = ComputeShotStaggerDirection(shot.Direction, part);
+            float targetLeanAmount = Mathf.Clamp(Mathf.Lerp(0.32f, 0.66f, shot.Power01) * followUpLeanBoost, 0.28f, 0.72f);
+
             if (now - lastShotTaskTime >= 0.035f)
             {
                 lastShotTaskTime = now;
@@ -1038,20 +1168,32 @@ namespace DeliriumRavenfield.Core
                     ? 82f
                     : Mathf.Lerp(118f, 185f, hpRatio);
                 float pwr = shot.Power01;
-                nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(10.5f, 7.2f, pwr));
-                nm_agent_set_override(Agent, "stayUpright", "stiffness", Mathf.Lerp(4.8f, 1.7f, pwr));
-                nm_agent_set_override(Agent, "shot", "spinePainMultiplier", Mathf.Lerp(1.1f, 2.7f, pwr));
-                nm_agent_task_shot_force(Agent, WorldEntry.World, shot.WeaponSet, part, ToNmVec(point), ToNmVec(shot.Direction), nmHealth, shot.TaskForce);
+                float uprightFatigue = Mathf.Lerp(1f, 0.35f, Mathf.Clamp01((consecutiveAliveHits - 1) / 3f));
+                nm_agent_set_override(Agent, "leanInDirection", "leanAmount", targetLeanAmount);
+                nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(10.0f, 6.8f, pwr) * Mathf.Lerp(1f, 0.80f, 1f - uprightFatigue));
+                nm_agent_set_override(Agent, "stayUpright", "stiffness", Mathf.Lerp(3.6f, 1.2f, pwr) * uprightFatigue);
+                nm_agent_set_override(Agent, "shot", "noReachRight", staggerDefiantFightBack ? 1f : 0f);
+                nm_agent_set_override(Agent, "shot", "useHeadLook", staggerDefiantFightBack ? 1f : 0f);
+                float spinePain = staggerDefiantFightBack
+                    ? -UnityEngine.Random.Range(0.55f, 1.05f)
+                    : RollSignedSpinePainMultiplier(part, shot.Direction, pwr, isDyingStagger: false);
+                nm_agent_set_override(Agent, "shot", "spinePainMultiplier", spinePain);
+                nm_agent_task_shot_force(Agent, WorldEntry.World, shot.WeaponSet, part, ToNmVec(safePoint), ToNmVec(shot.Direction), nmHealth, shot.TaskForce);
                 nm_agent_set_dead(Agent, 0);
+                // Immediately overwrite shottask's `hit.vel + d` lean vector with our clean bullet stagger direction
+                if (standingLocHit)
+                    SendCleanLeanInDirection(staggerDir, targetLeanAmount);
             }
 
             staggerElapsed = 0f;
             settledElapsed = 0f;
-            aliveLeanArmed = false;
-            aliveStaggerDir = shot.Direction;
-            aliveLeanAmount = Mathf.Lerp(0.45f, 0.95f, shot.Power01);
-            pendingWoundedTransitionTimer = health.IsWounded ? 0.65f : 0f;
-            if (!isGroundCondition && !wasGroundPhase && !health.RightArmRuined && !blindFireActive && !blindFireTriggeredThisStagger)
+            aliveLeanArmed = !standingLocHit;
+            aliveLeanStopSent = !standingLocHit;
+            aliveStaggerDir = staggerDir;
+            aliveLeanAmount = targetLeanAmount;
+            aliveLeanDuration = Mathf.Lerp(0.32f, 0.56f, shot.Power01);
+            pendingWoundedTransitionTimer = health.IsWounded ? (staggerDefiantFightBack ? 1.55f : 0.78f) : 0f;
+            if (!isGroundCondition && !wasGroundPhase && !health.RightArmRuined && !blindFireActive && !blindFireTriggeredThisStagger && !staggerDefiantFightBack)
             {
                 TryTriggerReflexBlindFire(isDeathShot: false);
             }
@@ -1241,6 +1383,7 @@ namespace DeliriumRavenfield.Core
                     nm_msg_set_bool(Agent, "onGround", onGround ? 1 : 0);
                     nm_msg_set_vec3(Agent, "anchorPos", ToNmVec(surrenderAnchorPos));
                     nm_msg_set_float(Agent, "weakness", health.Weakness01);
+                    nm_msg_set_float(Agent, "postureBias", health.SurrenderPostureBias);
                     nm_msg_send(Agent, WorldEntry.World);
 
                     activeWoundedBehavior = "surrender";
@@ -1252,7 +1395,13 @@ namespace DeliriumRavenfield.Core
                 case WoundedCondition.CrawlingTwoLegs:
                 {
                     ClearPartialKeyframe();
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
+                    woundedCombat.Reset();
+                    woundedGroundSettledElapsed = 0f;
                     EnsureDownedBehaviorRolled(isIncapacitated: true);
+                    bool initGrounded = CheckLivePelvisFloorSupport(0.75f * scale, out _, out float initFloorY, out float initHipH) &&
+                                        initHipH > -0.25f * scale && initHipH < 0.58f * scale;
+                    float initGroundZ = initGrounded ? initFloorY : -100000f;
                     if (activeWoundedBehavior != "woundedCrawl")
                     {
                         StopActiveWoundedBehavior();
@@ -1262,11 +1411,11 @@ namespace DeliriumRavenfield.Core
                         nm_msg_set_bool(Agent, "deadRightLeg", health.RightLegRuined ? 1 : 0);
                         nm_msg_set_bool(Agent, "leftArmInjured", health.LeftArmRuined ? 1 : 0);
                         nm_msg_set_vec3(Agent, "targetPosition", ToNmVec(anchor + facing * 6f));
-                        nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(downedFightBackActive ? threat : Vector3.zero));
+                        nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(Vector3.zero));
                         nm_msg_set_bool(Agent, "shooting", 0);
                         nm_msg_set_float(Agent, "speed", health.BothLegsRuined ? 0.75f : 0.95f);
                         nm_msg_set_float(Agent, "weakness", health.Weakness01);
-                        nm_msg_set_float(Agent, "groundZ", safeGroundY);
+                        nm_msg_set_float(Agent, "groundZ", initGroundZ);
                         nm_msg_send(Agent, WorldEntry.World);
                         activeWoundedBehavior = "woundedCrawl";
                     }
@@ -1280,16 +1429,26 @@ namespace DeliriumRavenfield.Core
                 {
                     ClearPartialKeyframe();
                     StopActiveWoundedBehavior();
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
+                    woundedCombat.Reset();
+                    woundedGroundSettledElapsed = 0f;
                     EnsureDownedBehaviorRolled(isIncapacitated: true);
+                    bool initGrounded = CheckLivePelvisFloorSupport(0.75f * scale, out _, out float initFloorY, out float initHipH) &&
+                                        initHipH > -0.25f * scale && initHipH < 0.58f * scale;
+                    float initGroundZ = initGrounded ? initFloorY : -100000f;
                     nm_msg_begin(Agent, "woundedClutch");
                     nm_msg_set_bool(Agent, "start", 1);
                     nm_msg_set_int(Agent, "woundPart", health.PrimaryTorsoWoundPart);
                     nm_msg_set_bool(Agent, "onGround", 1);
-                    nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(downedFightBackActive ? threat : Vector3.zero));
+                    nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(Vector3.zero));
+                    nm_msg_set_float(Agent, "hunchAmount", health.WoundedHunchBias);
+                    nm_msg_set_float(Agent, "sideBias", health.WoundedSideBias);
+                    nm_msg_set_float(Agent, "woundSide", health.WoundedLocalSide);
+                    nm_msg_set_int(Agent, "postureStyle", health.WoundedPostureStyle);
                     nm_msg_set_float(Agent, "weakness", health.Weakness01);
                     nm_msg_set_bool(Agent, "useLeftArm", health.LeftArmRuined ? 0 : 1);
-                    nm_msg_set_bool(Agent, "writhing", downedFightBackActive ? 0 : 1);
-                    nm_msg_set_float(Agent, "groundZ", safeGroundY);
+                    nm_msg_set_bool(Agent, "writhing", 1);
+                    nm_msg_set_float(Agent, "groundZ", initGroundZ);
                     nm_msg_send(Agent, WorldEntry.World);
 
                     activeWoundedBehavior = "woundedClutch";
@@ -1304,6 +1463,7 @@ namespace DeliriumRavenfield.Core
                     // Partial ragdoll: pin Pelvis + HEALTHY leg to Ravenfield NavMesh hop animation;
                     // BROKEN leg & ENTIRE UPPER BODY stay in smooth Delirium physics (zero jitter!)
                     Phase = RagdollPhase.WoundedStanding;
+                    woundedCombat.Reset();
                     SetPartialKeyframe(health.LeftLegRuined ? "lr" : "ll");
                     if (activeWoundedBehavior != "woundedHop")
                     {
@@ -1320,6 +1480,9 @@ namespace DeliriumRavenfield.Core
                         nm_msg_set_float(Agent, "weakness", health.Weakness01);
                         nm_msg_set_int(Agent, "clutchPart", clutchPart);
                         nm_msg_set_bool(Agent, "leftArmInjured", health.LeftArmRuined ? 1 : 0);
+                        nm_msg_set_float(Agent, "postureBias", health.WoundedHunchBias);
+                        nm_msg_set_float(Agent, "sideBias", health.WoundedSideBias);
+                        nm_msg_set_int(Agent, "postureStyle", health.WoundedPostureStyle);
                         nm_msg_send(Agent, WorldEntry.World);
                         activeWoundedBehavior = "woundedHop";
                     }
@@ -1332,13 +1495,14 @@ namespace DeliriumRavenfield.Core
                 case WoundedCondition.ArmOffhandDisabled:
                 {
                     // Partial ragdoll: pin Pelvis + Both Legs ("lb") to Ravenfield's smooth real walking animation;
-                    // UPPER BODY runs Delirium physics (front belly/chest clutch, limp left arm, pointArm shooting!)
+                    // UPPER BODY runs Delirium physics (varied upright/defiant/lean-back/side-guard clutch + pointArm shooting!)
                     Phase = RagdollPhase.WoundedStanding;
+                    woundedCombat.Reset();
                     SetPartialKeyframe("lb");
                     StopActiveWoundedBehavior();
                     bool clutchTorso = !health.LeftArmRuined && (health.StomachDamaged || health.ChestDamaged);
-                    float hunch = health.Condition == WoundedCondition.StomachHurt ? 0.50f : (health.Condition == WoundedCondition.ChestHurt ? 0.28f : 0.10f);
-                    float stag = health.Condition == WoundedCondition.ChestHurt ? 0.40f : 0.20f;
+                    float hunch = health.WoundedHunchBias;
+                    float stag = health.Condition == WoundedCondition.ChestHurt ? 0.36f : 0.22f;
 
                     nm_msg_begin(Agent, "woundedClutch");
                     nm_msg_set_bool(Agent, "start", 1);
@@ -1347,7 +1511,11 @@ namespace DeliriumRavenfield.Core
                     nm_msg_set_vec3(Agent, "anchorPos", ToNmVec(Vector3.zero));
                     nm_msg_set_vec3(Agent, "moveVel", ToNmVec(Actor != null ? Actor.Velocity() : Vector3.zero));
                     nm_msg_set_vec3(Agent, "facingDir", ToNmVec(facing));
+                    nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(Vector3.zero));
                     nm_msg_set_float(Agent, "hunchAmount", hunch);
+                    nm_msg_set_float(Agent, "sideBias", health.WoundedSideBias);
+                    nm_msg_set_float(Agent, "woundSide", health.WoundedLocalSide);
+                    nm_msg_set_int(Agent, "postureStyle", health.WoundedPostureStyle);
                     nm_msg_set_float(Agent, "staggerAmount", stag);
                     nm_msg_set_float(Agent, "weakness", health.Weakness01);
                     nm_msg_set_bool(Agent, "useLeftArm", clutchTorso ? 1 : 0);
@@ -1395,7 +1563,8 @@ namespace DeliriumRavenfield.Core
             // Emit arterial wound blood spurts & ground drops across all ruined wounds
             TickLocationalBleeding();
 
-            bool testRangeIdle = Plugin.LodManager != null && Plugin.LodManager.TestRangeMode;
+            // Use IsSuppressingWoundedCombat (only suppresses PureDummy, NEVER suppresses WoundedAiActive!)
+            bool suppressWoundedCombat = Plugin.LodManager != null && Plugin.LodManager.IsSuppressingWoundedCombat(Actor);
             Vector3 actorPos = Actor.transform.position;
             Vector3 actorVel = Actor.Velocity();
             Vector3 facing = Vector3.ProjectOnPlane(Actor.transform.forward, Vector3.up).normalized;
@@ -1415,13 +1584,22 @@ namespace DeliriumRavenfield.Core
                 nm_msg_set_bool(Agent, "onGround", health.Condition == WoundedCondition.SurrenderingGround ? 1 : 0);
                 nm_msg_set_vec3(Agent, "anchorPos", ToNmVec(surrenderAnchorPos));
                 nm_msg_set_float(Agent, "weakness", health.Weakness01);
+                nm_msg_set_float(Agent, "postureBias", health.SurrenderPostureBias);
                 nm_msg_send(Agent, WorldEntry.World);
                 return;
             }
 
             if (Phase == RagdollPhase.WoundedStanding)
             {
-                woundedCombat.TickStandingWounded(health, Agent, WorldEntry.World, dt, weaponRagdollHand, allowFire: !testRangeIdle);
+                // If Ravenfield triggered FallOver (e.g. walked/pushed off a ledge) or pelvis is now over a drop,
+                // immediately release partial keyframe so the bot genuinely falls off the edge instead of snapping back!
+                if (Actor.fallenOver || !CheckLivePelvisFloorSupport(1.65f * scale, out _, out _, out _))
+                {
+                    OnVanillaFallOverDuringWoundedStanding();
+                    return;
+                }
+
+                woundedCombat.TickStandingWounded(health, Agent, WorldEntry.World, dt, weaponRagdollHand, allowFire: !suppressWoundedCombat);
 
                 if (woundedCombat.CurrentAimTarget != Vector3.zero)
                 {
@@ -1436,14 +1614,23 @@ namespace DeliriumRavenfield.Core
                     nm_msg_set_vec3(Agent, "moveVel", ToNmVec(actorVel));
                     nm_msg_set_vec3(Agent, "facingDir", ToNmVec(facing));
                     nm_msg_set_float(Agent, "weakness", health.Weakness01);
+                    nm_msg_set_float(Agent, "postureBias", health.WoundedHunchBias);
+                    nm_msg_set_float(Agent, "sideBias", health.WoundedSideBias);
+                    nm_msg_set_int(Agent, "postureStyle", health.WoundedPostureStyle);
                     nm_msg_send(Agent, WorldEntry.World);
                 }
                 else if (activeWoundedBehavior == "woundedClutch")
                 {
+                    Vector3 standAim = (!suppressWoundedCombat && woundedCombat.IsPointingArmActive) ? woundedCombat.CurrentAimTarget : Vector3.zero;
                     nm_msg_begin(Agent, "woundedClutch");
                     nm_msg_set_vec3(Agent, "anchorPos", ToNmVec(Vector3.zero));
                     nm_msg_set_vec3(Agent, "moveVel", ToNmVec(actorVel));
                     nm_msg_set_vec3(Agent, "facingDir", ToNmVec(facing));
+                    nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(standAim));
+                    nm_msg_set_float(Agent, "hunchAmount", health.WoundedHunchBias);
+                    nm_msg_set_float(Agent, "sideBias", health.WoundedSideBias);
+                    nm_msg_set_float(Agent, "woundSide", health.WoundedLocalSide);
+                    nm_msg_set_int(Agent, "postureStyle", health.WoundedPostureStyle);
                     nm_msg_set_float(Agent, "weakness", health.Weakness01);
                     nm_msg_set_bool(Agent, "useLeftArm", (!health.LeftArmRuined && (health.StomachDamaged || health.ChestDamaged)) ? 1 : 0);
                     nm_msg_send(Agent, WorldEntry.World);
@@ -1454,25 +1641,27 @@ namespace DeliriumRavenfield.Core
             if (Phase == RagdollPhase.WoundedCrawling)
             {
                 bool isStomachClutch = health.Condition == WoundedCondition.FallenStomachClutch;
-                Vector3 pelvisPos = hips != null ? hips.position : lastComPos;
-                bool allowDownedFire = !testRangeIdle && downedFightBackActive;
-                woundedCombat.TickGroundWounded(health, Agent, WorldEntry.World, dt, pelvisPos, weaponRagdollHand, isStomachClutch, allowFire: allowDownedFire);
+                bool isGrounded = TryCheckGroundedForDownedAction(out Vector3 pelvisPos, out float realFloorY);
+                if (isGrounded)
+                    woundedGroundSettledElapsed += dt;
+                else
+                    woundedGroundSettledElapsed = 0f;
 
-                float safeGroundY = runtime.SampleGroundHeight(pelvisPos + Vector3.up * 0.35f, Actor.transform, pelvisPos.y - 0.15f);
+                // Wait until the bot has actually landed and settled on the floor (>=0.65s) before starting prop-up & aim!
+                bool allowDownedFire = !suppressWoundedCombat && downedFightBackActive && isGrounded && woundedGroundSettledElapsed >= 0.65f;
+                woundedCombat.TickGroundWounded(health, Agent, WorldEntry.World, dt, pelvisPos, weaponRagdollHand, isStomachClutch, allowFire: allowDownedFire, floorY: isGrounded ? realFloorY : float.NaN);
 
-                // Keep Ravenfield Actor root aligned with crawling pelvis so hitboxes, cover detection & enemy targeting match the crawling body!
+                float groundZParam = isGrounded ? realFloorY : -100000f;
+
+                // Keep Ravenfield Actor root aligned with crawling pelvis ONLY while actually on solid floor
                 woundedCrawlSyncTimer += dt;
-                if (woundedCrawlSyncTimer >= 0.12f && hips != null)
+                if (isGrounded && woundedCrawlSyncTimer >= 0.12f && hips != null)
                 {
                     woundedCrawlSyncTimer = 0f;
-                    Vector3 wantRoot = new Vector3(pelvisPos.x, safeGroundY, pelvisPos.z);
+                    Vector3 wantRoot = new Vector3(pelvisPos.x, realFloorY, pelvisPos.z);
                     if ((wantRoot - Actor.transform.position).sqrMagnitude > 0.04f)
                     {
-                        Transform ragObjTf = Actor.ragdoll != null && Actor.ragdoll.ragdollObject != null ? Actor.ragdoll.ragdollObject.transform : null;
-                        Transform origParent = ragObjTf != null ? ragObjTf.parent : null;
-                        if (ragObjTf != null) ragObjTf.SetParent(null, true);
-                        Actor.transform.position = wantRoot;
-                        if (ragObjTf != null) ragObjTf.SetParent(origParent, true);
+                        SyncActorRootToFloor(wantRoot);
                     }
                 }
 
@@ -1487,7 +1676,7 @@ namespace DeliriumRavenfield.Core
                     nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(allowDownedFire ? woundedCombat.CurrentAimTarget : Vector3.zero));
                     nm_msg_set_bool(Agent, "shooting", (allowDownedFire && woundedCombat.IsShootingBurst) ? 1 : 0);
                     nm_msg_set_float(Agent, "weakness", health.Weakness01);
-                    nm_msg_set_float(Agent, "groundZ", safeGroundY);
+                    nm_msg_set_float(Agent, "groundZ", groundZParam);
                     nm_msg_send(Agent, WorldEntry.World);
                 }
                 else if (activeWoundedBehavior == "woundedClutch")
@@ -1495,10 +1684,14 @@ namespace DeliriumRavenfield.Core
                     bool aimingNow = allowDownedFire && woundedCombat.CurrentAimTarget != Vector3.zero;
                     nm_msg_begin(Agent, "woundedClutch");
                     nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(aimingNow ? woundedCombat.CurrentAimTarget : Vector3.zero));
+                    nm_msg_set_float(Agent, "hunchAmount", health.WoundedHunchBias);
+                    nm_msg_set_float(Agent, "sideBias", health.WoundedSideBias);
+                    nm_msg_set_float(Agent, "woundSide", health.WoundedLocalSide);
+                    nm_msg_set_int(Agent, "postureStyle", health.WoundedPostureStyle);
                     nm_msg_set_float(Agent, "weakness", health.Weakness01);
                     nm_msg_set_bool(Agent, "useLeftArm", health.LeftArmRuined ? 0 : 1);
                     nm_msg_set_bool(Agent, "writhing", aimingNow ? 0 : 1);
-                    nm_msg_set_float(Agent, "groundZ", safeGroundY);
+                    nm_msg_set_float(Agent, "groundZ", groundZParam);
                     nm_msg_send(Agent, WorldEntry.World);
                 }
             }
@@ -1609,6 +1802,7 @@ namespace DeliriumRavenfield.Core
 
         public void ApplyMelee(DamageInfo info, bool fatal)
         {
+            LastTakeoverReason = fatal ? "Melee(fatal)" : "Melee";
             if (Phase == RagdollPhase.PhysicsGetUp)
             {
                 CancelPhysicsGetUp(fallIfLow: true);
@@ -1688,6 +1882,7 @@ namespace DeliriumRavenfield.Core
 
         public void ApplyExplosion(Vector3 origin, float radius, float rawForceOrSpeed, bool fatal, bool isAlreadyNormalizedSpeed = false)
         {
+            LastTakeoverReason = fatal ? "Explosion(fatal)" : "Explosion";
             if (Phase == RagdollPhase.PhysicsGetUp)
             {
                 CancelPhysicsGetUp(fallIfLow: false);
@@ -1715,51 +1910,81 @@ namespace DeliriumRavenfield.Core
             }
             else
             {
+                // Keep wall-brace, ledge, and smartFall active so alive blast victims catch the floor/walls & roll naturally!
+                ApplyEnvironmentReactionsBitmask(enabled: true);
                 EnterActiveFallenState();
+                fallenCatchFallSent = true;
                 staggerElapsed = 0f;
                 settledElapsed = 0f;
             }
         }
 
-        public void ApplyFallOver(Vector3 extraForce)
+        public void ApplyFallOver(Vector3 extraForce, string caller = null)
         {
             if (IsSyncLockstepControlled) return;
-            bool highFall = Actor.Velocity().y < -5.5f;
+            string via = !string.IsNullOrEmpty(caller) ? $"/{caller}" : "";
+            LastTakeoverReason = extraForce.sqrMagnitude > 0.01f
+                ? $"KnockOver(F={extraForce.magnitude:F0}{via})"
+                : $"FallOver{via}";
+            Vector3 actorVel = Actor.Velocity();
+            bool highFall = actorVel.y < -4.5f;
             float normMag = extraForce.sqrMagnitude > 0.01f
                 ? ConsumeBurstBudget(WeaponForceNormalizer.NormalizeKnockOverImpulse(extraForce.magnitude, config))
                 : 0f;
 
-            if (!EnsureTakenOver(startBalanced: !highFall && normMag < 65f, alreadyFallen: true)) return;
+            if (!EnsureTakenOver(startBalanced: false, alreadyFallen: true)) return;
+
+            ApplyEnvironmentReactionsBitmask(enabled: true);
 
             if (normMag > 0.5f)
             {
                 Vector3 dir = extraForce.normalized;
-                if (dir.y > 0.40f) { dir.y = 0.40f; dir.Normalize(); }
-                Vector3 point = hips != null ? hips.position + Vector3.up * 0.3f : Actor.transform.position + Vector3.up;
+                if (dir.y > 0.22f) { dir.y = 0.22f; dir.Normalize(); }
+                Vector3 point = hips != null ? hips.position + Vector3.up * 0.28f : Actor.transform.position + Vector3.up * 0.95f;
                 ApplyNaturalDistributedImpulse(10, point, dir, normMag, out _, out _);
             }
+
+            if (Actor.dead)
+            {
+                MarkDead();
+                return;
+            }
+
+            EnterActiveFallenState();
 
             if (highFall)
             {
                 nm_agent_task_high_fall(Agent, WorldEntry.World, null, IsPlayer ? 1 : 0);
+                fallenCatchFallSent = true;
             }
-            else if (normMag >= 65f)
+            else if (normMag >= 38f)
             {
-                nm_agent_task_catch_fall(Agent, null);
+                // Medium/hard knockdown (grenade dive, vehicle bump, heavy knock):
+                // Hands actively reach for floor/walls to break impact, knees bend, spin damped (GTA IV / RDR2 weight).
+                nm_msg_send_text(Agent, WorldEntry.World,
+                    "catchFall start=true armsStiffness=11.5 torsoStiffness=9.0 legsStiffness=5.5 forwardMaxArmOffset=0.82 backwardsMinArmOffset=-0.22 zAxisSpinReduction=0.65 useHeadLook=true");
+                fallenCatchFallSent = true;
             }
-
-            if (Actor.dead)
-                MarkDead();
             else
             {
-                EnterActiveFallenState();
-                TryTriggerReflexBlindFire(isDeathShot: false);
+                // Trip / low-speed fall: stumble with forward arm brace & natural forward/sideways momentum,
+                // then transition seamlessly into catchFall as they drop onto the floor!
+                Vector3 tripDir = Vector3.ProjectOnPlane(actorVel.sqrMagnitude > 0.25f ? actorVel : Actor.transform.forward, Vector3.up);
+                if (tripDir.sqrMagnitude < 1e-4f) tripDir = Actor.transform.forward;
+                tripDir = (tripDir.normalized + Actor.transform.right * UnityEngine.Random.Range(-0.35f, 0.35f)).normalized;
+                Vector3 chestPt = hips != null ? hips.position + Vector3.up * 0.25f : Actor.transform.position + Vector3.up * 0.95f;
+                ApplyNaturalDistributedImpulse(10, chestPt, tripDir, 15f, out _, out _);
+
+                nm_msg_send_text(Agent, WorldEntry.World,
+                    "stumble start=true legsStiffness=9.2 torsoStiffness=8.4 armsStiffness=10.8 useArmsBrace=true twistSpine=true useHeadLook=true zAxisSpinReduction=0.55 staggerTime=0.55 dropVal=0.26");
+                fallenCatchFallSent = false;
             }
         }
 
         public void ApplyHighFall()
         {
             if (IsSyncLockstepControlled) return;
+            LastTakeoverReason = "HighFall";
             if (!EnsureTakenOver(startBalanced: false, alreadyFallen: true)) return;
             nm_agent_task_high_fall(Agent, WorldEntry.World, null, IsPlayer ? 1 : 0);
             if (Actor.dead)
@@ -1767,7 +1992,6 @@ namespace DeliriumRavenfield.Core
             else
             {
                 EnterActiveFallenState();
-                TryTriggerReflexBlindFire(isDeathShot: false);
             }
         }
 
@@ -1791,12 +2015,11 @@ namespace DeliriumRavenfield.Core
         {
             if (IsSyncLockstepControlled) return;
             if (Actor == null || Actor.dead || IsPlayer || Actor.IsSeated()) return;
-            if (!IsSimulating && (Actor.stance != Actor.Stance.Stand || Actor.Velocity().sqrMagnitude > 2.5f * 2.5f))
-                return;
+            // Never freshly ragdoll an unshot animated bot from a near-miss bullet
+            if (!IsSimulating || Agent == IntPtr.Zero || WorldEntry == null) return;
             if (Time.time - lastNearMissTime < 2.0f) return;
             lastNearMissTime = Time.time;
 
-            if (!EnsureTakenOver(startBalanced: true, alreadyFallen: false)) return;
             nm_agent_near_miss(Agent, WorldEntry.World, ToNmVec(from), ToNmVec(dir.normalized));
             staggerElapsed = 0f;
             settledElapsed = 0f;
@@ -1805,6 +2028,7 @@ namespace DeliriumRavenfield.Core
 
         public void ApplyDeath(DamageInfo info)
         {
+            LastTakeoverReason = $"Death({info.type})";
             if (IsSyncLockstepControlled)
             {
                 if (Plugin.PlayroomSync != null && Plugin.PlayroomSync.IsConnected)
@@ -1860,6 +2084,7 @@ namespace DeliriumRavenfield.Core
 
         public void MarkDead(bool keepEntryBlend = false, bool keepEnvReactions = false)
         {
+            staggerDefiantFightBack = false;
             CancelPhysicsGetUp(fallIfLow: false);
             ClearPartialKeyframe();
             StopActiveWoundedBehavior();
@@ -1923,28 +2148,61 @@ namespace DeliriumRavenfield.Core
             GoFullyLimp();
         }
 
-        private void StartNaturalDeathCollapse()
+        private void StartHeadshotKneeBuckleCollapse(Vector3 shotDir)
         {
             if (Agent == IntPtr.Zero || WorldEntry == null) return;
-            // Stage 1 (0..0.30s): holdPose=true preserves the exact gun-holding / staggered joint angles
-            // (NEVER pulling toward [0,0,0] A-pose!) at low fading muscle tone with zero oppose_gravity
-            // so the bullet impulse whips the hit zone cleanly and gravity buckles the body naturally.
-            nm_agent_task_stop(Agent);
-            nm_msg_send_text(Agent, WorldEntry.World, "stopAllBehaviours");
-            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax relaxation=88 damping=0.18 holdPose=true");
-        }
-
-        private void GoFullyLimp()
-        {
-            if (Agent == IntPtr.Zero || WorldEntry == null) return;
-            // Stage 2: relax 99% with low damping (0.12x) and holdPose=true so even the 0.01% residual
-            // stiffness never pulls limbs back toward A-pose; body drapes completely naturally on the floor.
+            // GTA IV / RDR2 instant headshot crumple:
+            // 1) Legs & neck lose 99% muscle tone immediately with natural heavy joint damping (0.20..0.24) so knees
+            //    buckle straight under body weight instead of tipping over stiff like a plank!
+            // 2) Upper torso drops to 95% relaxed with 0.30 damping so arms & spine fold heavily without rubbery bounce.
             ClearPartialKeyframe();
             nm_agent_keyframe(Agent, "fb", 0);
             dyingCollapseActive = false;
             nm_agent_task_stop(Agent);
             nm_msg_send_text(Agent, WorldEntry.World, "stopAllBehaviours");
-            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax relaxation=99 damping=0.12 holdPose=true");
+            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax mask=lb relaxation=99 damping=0.24 holdPose=true");
+            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax mask=un relaxation=99 damping=0.20 holdPose=true");
+            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax mask=ub relaxation=95 damping=0.30 holdPose=true");
+
+            // Subtle downward + knee-buckle pelvis shear so upright bodies reliably fold at the knees
+            var pelv = new float[3];
+            if (nm_agent_get_part_transform(Agent, 0, pelv, null) >= 0)
+            {
+                Vector3 flat = Vector3.ProjectOnPlane(shotDir.sqrMagnitude > 1e-4f ? shotDir : -Actor.transform.forward, Vector3.up);
+                if (flat.sqrMagnitude < 1e-4f) flat = -Actor.transform.forward;
+                Vector3 buckleDir = (flat.normalized * 0.45f + Vector3.down * 0.89f).normalized;
+                nm_agent_apply_impulse(Agent, 0, pelv, ToNmVec(buckleDir * 14f));
+            }
+            if (Actor != null && Actor.dead)
+            {
+                nm_agent_set_dead(Agent, 1);
+                nm_agent_set_reactions(Agent, 0);
+            }
+        }
+
+        private void StartNaturalDeathCollapse()
+        {
+            if (Agent == IntPtr.Zero || WorldEntry == null) return;
+            // Stage 1 (0..0.30s): drop legs to 97% relaxed immediately so knees buckle under gravity,
+            // while torso/arms fold with heavier muscular damping (0.32) before settling fully limp!
+            nm_agent_task_stop(Agent);
+            nm_msg_send_text(Agent, WorldEntry.World, "stopAllBehaviours");
+            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax mask=lb relaxation=97 damping=0.24 holdPose=true");
+            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax mask=un relaxation=95 damping=0.24 holdPose=true");
+            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax mask=ub relaxation=88 damping=0.32 holdPose=true");
+        }
+
+        private void GoFullyLimp()
+        {
+            if (Agent == IntPtr.Zero || WorldEntry == null) return;
+            // Stage 2: relax 99% with weighted tendon damping (0.26x instead of frictionless 0.12x) and holdPose=true
+            // so corpses drape with genuine GTA IV / RDR2 weight on the floor instead of bouncing or flopping wildly.
+            ClearPartialKeyframe();
+            nm_agent_keyframe(Agent, "fb", 0);
+            dyingCollapseActive = false;
+            nm_agent_task_stop(Agent);
+            nm_msg_send_text(Agent, WorldEntry.World, "stopAllBehaviours");
+            nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax relaxation=99 damping=0.26 holdPose=true");
             if (Actor != null && Actor.dead)
             {
                 nm_agent_set_dead(Agent, 1);
@@ -1989,10 +2247,10 @@ namespace DeliriumRavenfield.Core
                 return;
             }
 
-            // Decay burst impulse budget swiftly (~0.22s window) so rapid gunfire keeps natural punch on every round
+            // Decay burst impulse budget swiftly (~0.18s window) so rapid gunfire keeps full pushback punch on every round
             if (burstImpulseUsed > 0f)
             {
-                float decayRate = Mathf.Max(config.MaxBurstImpulse.Value, 80f) / 0.22f;
+                float decayRate = Mathf.Max(config.MaxBurstImpulse.Value, 120f) / 0.18f;
                 burstImpulseUsed = Mathf.Max(0f, burstImpulseUsed - decayRate * dt);
             }
 
@@ -2010,6 +2268,13 @@ namespace DeliriumRavenfield.Core
             nm_agent_get_com(Agent, posArr, velArr);
             lastComPos = ToUnityVec(posArr);
             lastComVel = ToUnityVec(velArr);
+
+            // Keep Ravenfield's parachute countdown reset while Delirium owns a grounded/non-skydiving alive bot
+            // (since Patch_Actor_UpdateRagdollStates suppresses Actor.UpdateRagdollStates which normally resets it!)
+            if (!Actor.dead && !IsPlayer && lastComVel.y > -4.0f)
+            {
+                Patches.RavenfieldPatches.KeepParachuteCountdownReset(Actor);
+            }
 
             // Re-anchor Delirium static world geometry if the ragdoll moved far from its spawn world (e.g. blasted / dragged / hill tumble)
             worldReanchorCooldown -= dt;
@@ -2075,19 +2340,34 @@ namespace DeliriumRavenfield.Core
                     nm_agent_set_dead(Agent, 0);
 
                 // Re-arm leanInDirection after tick 1 (nm.rs clears self.lean when shot first activates dbm!)
-                // so the dying soldier genuinely stumbles 2-4 steps backwards in the bullet direction while clutching the wound.
+                // ONLY while still upright and balancing so we never push a falling body sideways/wrong-way.
                 if (!dyingLeanArmed && dyingStaggerElapsed >= 0.04f && !dyingRelaxTriggered)
                 {
                     dyingLeanArmed = true;
-                    Vector3 flatDir = Vector3.ProjectOnPlane(dyingStaggerDir, Vector3.up);
-                    if (flatDir.sqrMagnitude > 1e-4f)
+                    if (nm_agent_has_fallen(Agent) == 0 && nm_agent_is_balancing(Agent) == 1)
+                        SendCleanLeanInDirection(dyingStaggerDir, dyingLeanAmount);
+                }
+
+                // Defiant last-stand ("ฮึดสู้"): while clutching wound upright in DyingStagger, visibly raise gun & fire back!
+                if (staggerDefiantFightBack && !dyingRelaxTriggered && !blindFireActive &&
+                    nm_agent_has_fallen(Agent) == 0 && nm_agent_is_balancing(Agent) == 1)
+                {
+                    woundedCombat.TickDefiantStaggerFightBack(HealthState, Agent, WorldEntry.World, dt, weaponRagdollHand, allowFire: true);
+                    if (woundedCombat.CurrentAimTarget != Vector3.zero)
                     {
-                        flatDir.Normalize();
-                        var icL = System.Globalization.CultureInfo.InvariantCulture;
-                        nm_msg_send_text(Agent, WorldEntry.World, string.Format(icL,
-                            "leanInDirection start=true applyAsForce=true dir={0:F3},{1:F3},0 leanAmount={2:F2}",
-                            flatDir.x, flatDir.z, dyingLeanAmount));
+                        nm_msg_begin(Agent, "headLook");
+                        nm_msg_set_bool(Agent, "start", 1);
+                        nm_msg_set_vec3(Agent, "pos", ToNmVec(woundedCombat.CurrentAimTarget));
+                        nm_msg_set_float(Agent, "stiffness", 9.0f);
+                        nm_msg_set_float(Agent, "damping", 1.25f);
+                        nm_msg_set_bool(Agent, "alwaysLook", 1);
+                        nm_msg_send(Agent, WorldEntry.World);
                     }
+                }
+                else if (staggerDefiantFightBack && dyingRelaxTriggered)
+                {
+                    staggerDefiantFightBack = false;
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
                 }
 
                 // Mid-stagger muscle fade: after clutching & staggering upright for ~45% of the window,
@@ -2095,6 +2375,8 @@ namespace DeliriumRavenfield.Core
                 if (!dyingRelaxTriggered && dyingStaggerElapsed >= dyingStaggerDuration * 0.45f)
                 {
                     dyingRelaxTriggered = true;
+                    staggerDefiantFightBack = false;
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
                     float rem = Mathf.Max(dyingStaggerDuration - dyingStaggerElapsed, 0.45f);
                     var ic = System.Globalization.CultureInfo.InvariantCulture;
                     nm_msg_send_text(Agent, WorldEntry.World, "stayUpright start=false");
@@ -2276,19 +2558,34 @@ namespace DeliriumRavenfield.Core
                 if (!aliveLeanArmed && staggerElapsed >= 0.04f && staggerElapsed < 0.25f)
                 {
                     aliveLeanArmed = true;
-                    Vector3 flatDir = Vector3.ProjectOnPlane(aliveStaggerDir, Vector3.up);
-                    if (flatDir.sqrMagnitude > 1e-4f)
-                    {
-                        flatDir.Normalize();
-                        var icL = System.Globalization.CultureInfo.InvariantCulture;
-                        nm_msg_send_text(Agent, WorldEntry.World, string.Format(icL,
-                            "leanInDirection start=true applyAsForce=true dir={0:F3},{1:F3},0 leanAmount={2:F2}",
-                            flatDir.x, flatDir.z, aliveLeanAmount));
-                    }
+                    aliveLeanStopSent = false;
+                    if (nm_agent_has_fallen(Agent) == 0 && nm_agent_is_balancing(Agent) == 1)
+                        SendCleanLeanInDirection(aliveStaggerDir, aliveLeanAmount);
+                    else
+                        aliveLeanStopSent = true;
                 }
-                if (hasFallen)
+                else if (aliveLeanArmed && !aliveLeanStopSent && staggerElapsed >= aliveLeanDuration)
                 {
+                    aliveLeanStopSent = true;
+                    nm_msg_send_text(Agent, WorldEntry.World, "leanInDirection start=false");
+                }
+
+                // Check direct floor support beneath live pelvis so a bot staggered off a ledge/roof/balcony
+                // NEVER snaps back to WoundedStanding or standing animation on the old edge!
+                bool hasFloorUnderPelvis = CheckLivePelvisFloorSupport(1.60f * scale, out Vector3 staggerPelvis, out float staggerFloorY, out float staggerHipH);
+                bool droppingOffEdge = (!hasFloorUnderPelvis && staggerElapsed >= 0.08f) || lastComVel.y < -1.35f;
+                bool safelyStandingOnFloor = hasFloorUnderPelvis &&
+                                             staggerHipH >= 0.68f * scale &&
+                                             staggerHipH <= 1.35f * scale &&
+                                             Mathf.Abs(lastComVel.y) < 0.45f &&
+                                             IsHeadUprightAbovePelvis(staggerPelvis);
+
+                if (hasFallen || droppingOffEdge)
+                {
+                    staggerDefiantFightBack = false;
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
                     pendingWoundedTransitionTimer = 0f;
+                    settledElapsed = 0f;
                     if (HealthState != null && HealthState.IsWounded)
                     {
                         if (HealthState.Condition == WoundedCondition.HoppingOneLeg)
@@ -2306,25 +2603,61 @@ namespace DeliriumRavenfield.Core
                         }
                     }
                     EnterActiveFallenState();
+                    if (droppingOffEdge && !hasFloorUnderPelvis && Agent != IntPtr.Zero && WorldEntry != null)
+                    {
+                        nm_msg_send_text(Agent, WorldEntry.World, "stayUpright start=false");
+                        nm_agent_task_high_fall(Agent, WorldEntry.World, null, IsPlayer ? 1 : 0);
+                        fallenCatchFallSent = true;
+                    }
                     return;
                 }
 
-                // While startled blind-fire is actively discharging its 2-4 shots, let it finish before transitioning or recovering
+                // While startled blind-fire is actively discharging, let it finish before transitioning or recovering
                 if (blindFireActive)
                     return;
 
-                // After a rapid-fire burst pauses while still standing wounded, smoothly enter WoundedStanding!
+                // Defiant fight-back ("ฮึดสู้"): left arm clutches wound via Shot (noReachRight=true), right arm visibly
+                // raises & aims gun at the shooter and fires back only once physically aligned!
+                if (staggerDefiantFightBack && !IsPlayer && safelyStandingOnFloor && balancing)
+                {
+                    bool suppressCombat = Plugin.LodManager != null && Plugin.LodManager.IsSuppressingWoundedCombat(Actor);
+                    woundedCombat.TickDefiantStaggerFightBack(HealthState, Agent, WorldEntry.World, dt, weaponRagdollHand, allowFire: !suppressCombat);
+                    if (woundedCombat.CurrentAimTarget != Vector3.zero)
+                    {
+                        nm_msg_begin(Agent, "headLook");
+                        nm_msg_set_bool(Agent, "start", 1);
+                        nm_msg_set_vec3(Agent, "pos", ToNmVec(woundedCombat.CurrentAimTarget));
+                        nm_msg_set_float(Agent, "stiffness", 9.0f);
+                        nm_msg_set_float(Agent, "damping", 1.25f);
+                        nm_msg_set_bool(Agent, "alwaysLook", 1);
+                        nm_msg_send(Agent, WorldEntry.World);
+                    }
+                }
+                else if (staggerDefiantFightBack && (!safelyStandingOnFloor || !balancing))
+                {
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
+                }
+
+                // After a rapid-fire burst pauses while still standing wounded, smoothly enter WoundedStanding ONLY
+                // when genuinely supported on solid floor (syncing Actor root to current floor spot first so SetPartialKeyframe
+                // never teleports the bot back onto an edge!).
                 if (pendingWoundedTransitionTimer > 0f)
                 {
                     pendingWoundedTransitionTimer -= dt;
                     if (pendingWoundedTransitionTimer <= 0f && HealthState != null && HealthState.IsWounded)
                     {
-                        TransitionToWoundedBehavior(HealthState);
-                        return;
+                        if (safelyStandingOnFloor && balancing)
+                        {
+                            SyncActorRootToFloor(new Vector3(staggerPelvis.x, staggerFloorY, staggerPelvis.z));
+                            TransitionToWoundedBehavior(HealthState);
+                            return;
+                        }
+                        // Still unsteady or tipping near an edge: wait briefly instead of snapping back
+                        pendingWoundedTransitionTimer = 0.15f;
                     }
                 }
 
-                bool standingStill = (settled || (balancing && lastComVel.magnitude < 0.35f)) && staggerElapsed > 0.35f;
+                bool standingStill = safelyStandingOnFloor && (settled || (balancing && lastComVel.magnitude < 0.35f)) && staggerElapsed > 0.35f;
                 if (standingStill)
                     settledElapsed += dt;
                 else
@@ -2333,7 +2666,14 @@ namespace DeliriumRavenfield.Core
                 if (settledElapsed >= config.StaggerRecoverSeconds.Value ||
                     staggerElapsed >= config.MaxStaggerTimeBeforeForceRecover.Value)
                 {
-                    BeginBlendBackToStanding();
+                    if (safelyStandingOnFloor)
+                    {
+                        BeginBlendBackToStanding();
+                    }
+                    else
+                    {
+                        EnterActiveFallenState();
+                    }
                 }
             }
             else if (Phase == RagdollPhase.ActiveFallen)
@@ -2344,33 +2684,110 @@ namespace DeliriumRavenfield.Core
 
                 fallenElapsed += dt;
 
-                // If somehow recovered onto feet without falling, allow stand recovery
-                if (!hasFallen && settled && !wasFallenBeforeTakeover && !activeFallenBehaviorActive)
+                // Check live pelvis support directly above a real floor surface (no radial ledge pull!)
+                bool hasFloorNear = CheckLivePelvisFloorSupport(0.75f * scale, out Vector3 fallenPelvis, out float fallenFloorY, out float fallenHipH);
+                bool restingOnFloor = hasFloorNear &&
+                                      fallenHipH > -0.25f * scale &&
+                                      fallenHipH < 0.62f * scale &&
+                                      Mathf.Abs(lastComVel.y) < 0.38f;
+                bool settledForDownedAction = restingOnFloor && lastComVel.magnitude < 1.15f;
+
+                if (settledForDownedAction)
+                    fallenGroundedElapsed += dt;
+                else
+                    fallenGroundedElapsed = 0f;
+
+                // If the ragdoll is hanging/snagged at a ledge lip with its pelvis over empty air, never force get-up
+                // back onto the ledge; relax lingering tasks gently so gravity pulls it naturally off the edge!
+                if (!hasFloorNear && lastComVel.magnitude < 0.60f && fallenElapsed >= 0.45f)
+                {
+                    fallenLedgeHangElapsed += dt;
+                    if (fallenLedgeHangElapsed >= 0.55f)
+                    {
+                        fallenLedgeHangElapsed = 0f;
+                        if (activeFallenBehaviorActive)
+                        {
+                            woundedCombat.StopPointArm(Agent, WorldEntry.World);
+                            StopActiveWoundedBehavior();
+                            activeFallenBehaviorActive = false;
+                        }
+                        nm_agent_task_stop(Agent);
+                        nm_msg_send_text(Agent, WorldEntry.World, "stopAllBehaviours");
+                        nm_msg_send_text(Agent, WorldEntry.World, "bodyRelax relaxation=80 damping=0.35 holdPose=false");
+                        fallenTaskStopped = true;
+                    }
+                }
+                else
+                {
+                    fallenLedgeHangElapsed = 0f;
+                }
+
+                // If actively running downed fight-back / writhing and knocked off a ledge into mid-air, cancel immediately!
+                if (activeFallenBehaviorActive && (!hasFloorNear || lastComVel.y < -0.95f))
+                {
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
+                    StopActiveWoundedBehavior();
+                    activeFallenBehaviorActive = false;
+                    downedFightBackElapsed = 0f;
+                }
+
+                // Transition stumbling / newly-fallen alive bots into active hand-bracing catchFall as they drop
+                if (!fallenCatchFallSent && !activeFallenBehaviorActive && (hasFallen || fallenElapsed >= 0.32f))
+                {
+                    fallenCatchFallSent = true;
+                    nm_msg_send_text(Agent, WorldEntry.World,
+                        "catchFall start=true armsStiffness=10.8 torsoStiffness=8.4 legsStiffness=4.8 forwardMaxArmOffset=0.82 backwardsMinArmOffset=-0.22 zAxisSpinReduction=0.60 useHeadLook=true");
+                }
+
+                // If somehow recovered onto feet without falling AND actually standing tall upright on solid ground, allow stand recovery
+                if (!hasFallen && settled && !wasFallenBeforeTakeover && !activeFallenBehaviorActive &&
+                    fallenElapsed >= 0.35f &&
+                    Mathf.Abs(lastComVel.y) < 0.35f &&
+                    CheckLivePelvisFloorSupport(1.35f * scale, out Vector3 standPelvis, out _, out float standHipH) &&
+                    standHipH >= 0.72f * scale && standHipH <= 1.35f * scale &&
+                    IsHeadUprightAbovePelvis(standPelvis))
                 {
                     BeginBlendBackToStanding();
                     return;
                 }
 
-                // Wait briefly (~0.35s) to settle onto the floor, then run rolled downed fight-back (supine/prone aim) OR natural writhing
-                // Skip injury-writhing for unhurt bots that merely tripped / fell without taking damage!
+                // Wait until actually landed & settled on the floor (~0.35s settled, >=0.50s fallen), then run rolled
+                // downed fight-back (supine/prone aim with deliberate slow raise) OR natural writhing.
+                // Skip injury-writhing for unshot trips / FallOver events (only writhe when actually wounded or shot/blasted!)
+                bool fromCombatHit = !string.IsNullOrEmpty(LastTakeoverReason) &&
+                                     (LastTakeoverReason.StartsWith("LocShot", StringComparison.Ordinal) ||
+                                      LastTakeoverReason.StartsWith("Shot", StringComparison.Ordinal) ||
+                                      LastTakeoverReason.StartsWith("Explosion", StringComparison.Ordinal) ||
+                                      LastTakeoverReason.StartsWith("Melee", StringComparison.Ordinal));
                 bool isHurtOrWounded = (HealthState != null && HealthState.IsWounded) ||
-                                       (Actor != null && Actor.health < Actor.maxHealth * 0.95f);
-                if (!IsPlayer && isHurtOrWounded && fallenElapsed >= 0.35f && !blindFireActive)
+                                       (fromCombatHit && Actor != null && Actor.health < Actor.maxHealth * 0.95f);
+                if (!IsPlayer && isHurtOrWounded && fallenElapsed >= 0.72f && !blindFireActive &&
+                    (activeFallenBehaviorActive || (settledForDownedAction && fallenGroundedElapsed >= 0.45f)))
                 {
                     EnsureDownedBehaviorRolled(isIncapacitated: false);
-                    bool testRangeIdle = Plugin.LodManager != null && Plugin.LodManager.TestRangeMode;
-                    Vector3 pelvisPos = hips != null ? hips.position : lastComPos;
-                    float safeGroundY = runtime.SampleGroundHeight(pelvisPos + Vector3.up * 0.35f, Actor.transform, pelvisPos.y - 0.15f);
+                    bool suppressDownedCombat = Plugin.LodManager != null && Plugin.LodManager.IsSuppressingWoundedCombat(Actor);
+                    Vector3 pelvisPos = fallenPelvis;
+                    float safeGroundY = hasFloorNear ? fallenFloorY : -100000f;
                     float weakness = HealthState != null ? HealthState.Weakness01 : 0.15f;
                     int woundPart = HealthState != null ? HealthState.LastHitPart : 8;
+                    int pStyle = HealthState != null ? HealthState.WoundedPostureStyle : downedWritheStyle;
+                    float wHunch = HealthState != null ? HealthState.WoundedHunchBias : downedWritheHunch;
+                    float wSide = HealthState != null ? HealthState.WoundedSideBias : downedWritheSide;
+                    float wLocalSide = HealthState != null ? HealthState.WoundedLocalSide : downedWritheSide;
+                    bool clutchLeft = downedFightBackClutchLeft && (HealthState == null || !HealthState.LeftArmRuined);
 
-                    if (downedFightBackActive && !testRangeIdle)
+                    if (downedFightBackActive && !suppressDownedCombat)
                     {
+                        if (!activeFallenBehaviorActive)
+                        {
+                            // Fresh ground aim state: guarantees full prop-up + visible arm raise + alignment hold before any shot!
+                            woundedCombat.Reset();
+                        }
                         downedFightBackElapsed += dt;
                         EnsureWeaponVisibleInRagdollHand();
-                        woundedCombat.TickGroundWounded(HealthState, Agent, WorldEntry.World, dt, pelvisPos, weaponRagdollHand, isStomachGroundClutch: true, allowFire: true);
+                        woundedCombat.TickGroundWounded(HealthState, Agent, WorldEntry.World, dt, pelvisPos, weaponRagdollHand, isStomachGroundClutch: true, allowFire: restingOnFloor, floorY: hasFloorNear ? fallenFloorY : float.NaN);
 
-                        bool hasTarget = woundedCombat.CurrentAimTarget != Vector3.zero;
+                        bool hasTarget = restingOnFloor && woundedCombat.CurrentAimTarget != Vector3.zero;
                         if (!activeFallenBehaviorActive)
                         {
                             nm_agent_task_stop(Agent);
@@ -2382,8 +2799,12 @@ namespace DeliriumRavenfield.Core
                             nm_msg_set_int(Agent, "woundPart", woundPart);
                             nm_msg_set_bool(Agent, "onGround", 1);
                             nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(hasTarget ? woundedCombat.CurrentAimTarget : Vector3.zero));
+                            nm_msg_set_float(Agent, "hunchAmount", wHunch);
+                            nm_msg_set_float(Agent, "sideBias", wSide);
+                            nm_msg_set_float(Agent, "woundSide", wLocalSide);
+                            nm_msg_set_int(Agent, "postureStyle", pStyle);
                             nm_msg_set_float(Agent, "weakness", weakness);
-                            nm_msg_set_bool(Agent, "useLeftArm", 0);
+                            nm_msg_set_bool(Agent, "useLeftArm", clutchLeft ? 1 : 0);
                             nm_msg_set_bool(Agent, "writhing", hasTarget ? 0 : 1);
                             nm_msg_set_float(Agent, "groundZ", safeGroundY);
                             nm_msg_send(Agent, WorldEntry.World);
@@ -2392,8 +2813,12 @@ namespace DeliriumRavenfield.Core
                         {
                             nm_msg_begin(Agent, "woundedClutch");
                             nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(hasTarget ? woundedCombat.CurrentAimTarget : Vector3.zero));
+                            nm_msg_set_float(Agent, "hunchAmount", wHunch);
+                            nm_msg_set_float(Agent, "sideBias", wSide);
+                            nm_msg_set_float(Agent, "woundSide", wLocalSide);
+                            nm_msg_set_int(Agent, "postureStyle", pStyle);
                             nm_msg_set_float(Agent, "weakness", weakness);
-                            nm_msg_set_bool(Agent, "useLeftArm", 0);
+                            nm_msg_set_bool(Agent, "useLeftArm", clutchLeft ? 1 : 0);
                             nm_msg_set_bool(Agent, "writhing", hasTarget ? 0 : 1);
                             nm_msg_set_float(Agent, "groundZ", safeGroundY);
                             nm_msg_send(Agent, WorldEntry.World);
@@ -2401,8 +2826,8 @@ namespace DeliriumRavenfield.Core
 
                         bool finishedBursts = woundedCombat.CompletedBurstCount >= downedFightBackMaxBursts;
                         bool lostTargetTimeout = !hasTarget && downedFightBackElapsed >= 1.35f;
-                        bool maxFightTime = downedFightBackElapsed >= 4.8f;
-                        if (finishedBursts || lostTargetTimeout || maxFightTime)
+                        bool maxFightTime = downedFightBackElapsed >= 6.5f;
+                        if ((finishedBursts || lostTargetTimeout || maxFightTime) && restingOnFloor)
                         {
                             woundedCombat.StopPointArm(Agent, WorldEntry.World);
                             StopActiveWoundedBehavior();
@@ -2426,6 +2851,10 @@ namespace DeliriumRavenfield.Core
                             nm_msg_set_int(Agent, "woundPart", woundPart);
                             nm_msg_set_bool(Agent, "onGround", 1);
                             nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(Vector3.zero));
+                            nm_msg_set_float(Agent, "hunchAmount", wHunch);
+                            nm_msg_set_float(Agent, "sideBias", wSide);
+                            nm_msg_set_float(Agent, "woundSide", wLocalSide);
+                            nm_msg_set_int(Agent, "postureStyle", pStyle);
                             nm_msg_set_float(Agent, "weakness", weakness);
                             nm_msg_set_bool(Agent, "useLeftArm", (HealthState != null && HealthState.LeftArmRuined) ? 0 : 1);
                             nm_msg_set_bool(Agent, "writhing", 1);
@@ -2436,13 +2865,17 @@ namespace DeliriumRavenfield.Core
                         {
                             nm_msg_begin(Agent, "woundedClutch");
                             nm_msg_set_vec3(Agent, "aimTarget", ToNmVec(Vector3.zero));
+                            nm_msg_set_float(Agent, "hunchAmount", wHunch);
+                            nm_msg_set_float(Agent, "sideBias", wSide);
+                            nm_msg_set_float(Agent, "woundSide", wLocalSide);
+                            nm_msg_set_int(Agent, "postureStyle", pStyle);
                             nm_msg_set_float(Agent, "weakness", weakness);
                             nm_msg_set_bool(Agent, "writhing", 1);
                             nm_msg_set_float(Agent, "groundZ", safeGroundY);
                             nm_msg_send(Agent, WorldEntry.World);
                         }
 
-                        if (downedFightBackElapsed >= downedWritheDuration || fallenElapsed >= config.MaxFallenBeforeGetUp.Value + 1.5f)
+                        if ((downedFightBackElapsed >= downedWritheDuration || fallenElapsed >= config.MaxFallenBeforeGetUp.Value + 1.5f) && restingOnFloor)
                         {
                             StopActiveWoundedBehavior();
                             activeFallenBehaviorActive = false;
@@ -2453,19 +2886,19 @@ namespace DeliriumRavenfield.Core
                 }
 
                 // After ~0.9s on the floor, stop lingering shot/writhe tasks so limbs settle cleanly for get-up
-                if (!fallenTaskStopped && fallenElapsed >= 0.9f)
+                if (!fallenTaskStopped && restingOnFloor && fallenElapsed >= 0.9f)
                 {
                     nm_agent_task_stop(Agent);
                     fallenTaskStopped = true;
                 }
 
                 float stillTarget = config.LyingStillBeforeGetUp.Value;
-                if (lastComVel.magnitude < 0.28f)
+                if (restingOnFloor && lastComVel.magnitude < 0.28f)
                     fallenStillElapsed += dt;
                 else
                     fallenStillElapsed = 0f;
 
-                if ((lastComPos - fallenAnchorPos).sqrMagnitude < 0.12f * 0.12f)
+                if (restingOnFloor && (lastComPos - fallenAnchorPos).sqrMagnitude < 0.12f * 0.12f)
                 {
                     fallenAnchorElapsed += dt;
                 }
@@ -2476,10 +2909,12 @@ namespace DeliriumRavenfield.Core
                 }
 
                 // Trigger pure-Delirium get-up (AI bots) or Ravenfield GetUp (player / when toggle off)
-                if (nm_agent_should_get_up(Agent, stillTarget) == 1 ||
-                    fallenStillElapsed >= stillTarget ||
-                    (fallenElapsed >= 1.1f && fallenAnchorElapsed >= stillTarget) ||
-                    fallenElapsed >= config.MaxFallenBeforeGetUp.Value)
+                // STRICTLY ONLY when resting on a real floor directly beneath the pelvis — NEVER mid-air or hanging off a ledge!
+                if (restingOnFloor &&
+                    (nm_agent_should_get_up(Agent, stillTarget) == 1 ||
+                     fallenStillElapsed >= stillTarget ||
+                     (fallenElapsed >= 1.1f && fallenAnchorElapsed >= stillTarget) ||
+                     fallenElapsed >= config.MaxFallenBeforeGetUp.Value))
                 {
                     RequestGetUpFromFallen();
                 }
@@ -2490,9 +2925,15 @@ namespace DeliriumRavenfield.Core
                     nm_agent_set_dead(Agent, 0);
 
                 physicsGetUpElapsed += dt;
-                Vector3 hipPos = hips != null ? hips.position : lastComPos;
-                float groundY = runtime.SampleGroundHeight(hipPos + Vector3.up * 0.4f, Actor.transform, hipPos.y - 2.5f);
-                float hipHeight = hipPos.y - groundY;
+                bool hasGetUpFloor = CheckLivePelvisFloorSupport(1.45f * scale, out Vector3 hipPos, out float groundY, out float hipHeight);
+                if (!hasGetUpFloor || lastComVel.y < -1.4f)
+                {
+                    // Slid or fell off a ledge while getting up -> abort get-up and fall cleanly!
+                    CancelPhysicsGetUp(fallIfLow: false);
+                    EnterActiveFallenState();
+                    return;
+                }
+
                 float headAboveHips = 0f;
                 var headPosArr = new float[3];
                 if (nm_agent_get_part_transform(Agent, 12, headPosArr, null) >= 0)
@@ -2501,7 +2942,10 @@ namespace DeliriumRavenfield.Core
                     headAboveHips = 0.50f * scale;
 
                 bool learnedRunning = nm_agent_learned_getup_running(Agent) == 1;
-                bool isHighEnough = hipHeight >= 0.76f * scale && headAboveHips >= 0.44f * scale;
+                bool isHighEnough = hipHeight >= 0.76f * scale &&
+                                    hipHeight <= 1.35f * scale &&
+                                    headAboveHips >= 0.44f * scale &&
+                                    Mathf.Abs(lastComVel.y) < 0.45f;
 
                 if (isHighEnough && !physicsGetUpFallbackActive && (!learnedRunning || balancing))
                 {
@@ -2549,8 +2993,105 @@ namespace DeliriumRavenfield.Core
             }
         }
 
+        private bool IsHeadUprightAbovePelvis(Vector3 pelvisPos)
+        {
+            if (Agent == IntPtr.Zero) return true;
+            var headArr = new float[3];
+            if (nm_agent_get_part_transform(Agent, 12, headArr, null) >= 0)
+            {
+                return (ToUnityVec(headArr).y - pelvisPos.y) >= 0.42f * scale;
+            }
+            return true;
+        }
+
+        public bool IsHighAltitudeFreefallForParachute()
+        {
+            if (!IsSimulating || Actor == null || Actor.dead) return false;
+            if (lastComVel.y >= -7.5f) return false;
+            return !CheckLivePelvisFloorSupport(12.0f * scale, out _, out _, out _);
+        }
+
+        private bool CheckLivePelvisFloorSupport(float maxDrop, out Vector3 pelvisPos, out float floorY, out float heightAboveFloor)
+        {
+            pelvisPos = hips != null ? hips.position : lastComPos;
+            if (Agent != IntPtr.Zero)
+            {
+                var p = new float[3];
+                if (nm_agent_get_part_transform(Agent, 0, p, null) >= 0)
+                    pelvisPos = ToUnityVec(p);
+            }
+            if (runtime.TrySampleExactFloorBelow(pelvisPos, Actor != null ? Actor.transform : null, maxDrop, out floorY))
+            {
+                heightAboveFloor = pelvisPos.y - floorY;
+                return true;
+            }
+            heightAboveFloor = maxDrop + 1f;
+            return false;
+        }
+
+        private bool TryCheckGroundedForDownedAction(out Vector3 pelvisPos, out float floorY)
+        {
+            if (CheckLivePelvisFloorSupport(0.75f * scale, out pelvisPos, out floorY, out float hipH))
+            {
+                return hipH > -0.25f * scale &&
+                       hipH < 0.56f * scale &&
+                       Mathf.Abs(lastComVel.y) < 0.42f &&
+                       lastComVel.magnitude < 1.15f;
+            }
+            return false;
+        }
+
+        private void SyncActorRootToFloor(Vector3 floorPoint)
+        {
+            if (Actor == null) return;
+            Transform ragObjTf = Actor.ragdoll != null && Actor.ragdoll.ragdollObject != null ? Actor.ragdoll.ragdollObject.transform : null;
+            Transform origParent = ragObjTf != null ? ragObjTf.parent : null;
+            if (ragObjTf != null) ragObjTf.SetParent(null, true);
+            Actor.transform.position = floorPoint;
+            if (ragObjTf != null) ragObjTf.SetParent(origParent, true);
+        }
+
+        public void OnVanillaFallOverDuringWoundedStanding()
+        {
+            if (Actor == null || Actor.dead || !IsSimulating) return;
+            if (Phase != RagdollPhase.WoundedStanding) return;
+
+            ClearPartialKeyframe();
+            StopActiveWoundedBehavior();
+            if (Agent != IntPtr.Zero && WorldEntry != null)
+                woundedCombat.StopPointArm(Agent, WorldEntry.World);
+
+            if (HealthState != null && HealthState.IsWounded)
+            {
+                if (HealthState.Condition == WoundedCondition.HoppingOneLeg)
+                {
+                    HealthState.IsFallenWithOneDeadLeg = true;
+                    HealthState.ResolveCondition();
+                }
+                if (HealthState.Condition == WoundedCondition.CrawlingOneLeg ||
+                    HealthState.Condition == WoundedCondition.CrawlingTwoLegs ||
+                    HealthState.Condition == WoundedCondition.FallenStomachClutch ||
+                    HealthState.Condition == WoundedCondition.SurrenderingGround)
+                {
+                    TransitionToWoundedBehavior(HealthState);
+                    return;
+                }
+            }
+
+            EnterActiveFallenState();
+            if (Agent != IntPtr.Zero && WorldEntry != null && !CheckLivePelvisFloorSupport(1.60f * scale, out _, out _, out _))
+            {
+                nm_msg_send_text(Agent, WorldEntry.World, "stayUpright start=false");
+                nm_agent_task_high_fall(Agent, WorldEntry.World, null, IsPlayer ? 1 : 0);
+                fallenCatchFallSent = true;
+            }
+        }
+
         private void EnterActiveFallenState()
         {
+            staggerDefiantFightBack = false;
+            ClearPartialKeyframe();
+            StopActiveWoundedBehavior();
             ResetDownedFightBackState();
             EnsureDownedBehaviorRolled(isIncapacitated: false);
             bool keepWeaponVisible = blindFireActive || downedFightBackActive;
@@ -2561,6 +3102,8 @@ namespace DeliriumRavenfield.Core
             Phase = RagdollPhase.ActiveFallen;
             fallenElapsed = 0f;
             fallenStillElapsed = 0f;
+            fallenGroundedElapsed = 0f;
+            fallenLedgeHangElapsed = 0f;
             fallenAnchorPos = lastComPos != Vector3.zero ? lastComPos : (hips != null ? hips.position : Actor.transform.position);
             fallenAnchorElapsed = 0f;
             fallenTaskStopped = false;
@@ -2662,9 +3205,10 @@ namespace DeliriumRavenfield.Core
             UpdateAndApplyBreathing(Time.deltaTime);
 
             // Keep bot's active weapon glued to the ragdoll hand ONLY when actively holding/firing,
-            // and hide it whenever fallen/writhing/dying without blind-fire so it NEVER floats on the hidden animatedObject!
+            // and hide it whenever fallen/writhing/dying without blind-fire/defiant-last-stand so it NEVER floats on animatedObject!
             bool holdWeaponOnHand = Phase == RagdollPhase.ActiveStagger ||
                                     Phase == RagdollPhase.WoundedStanding ||
+                                    (Phase == RagdollPhase.DyingStagger && staggerDefiantFightBack) ||
                                     (Phase == RagdollPhase.WoundedCrawling && downedFightBackActive) ||
                                     (Phase == RagdollPhase.ActiveFallen && downedFightBackActive) ||
                                     blindFireActive;
@@ -2673,9 +3217,9 @@ namespace DeliriumRavenfield.Core
             {
                 if (holdWeaponOnHand)
                 {
-                    if (!weaponAttachedToRagdoll && !Actor.dead && Actor.HasUnholsteredWeapon() && Actor.activeWeapon != null)
+                    if (!weaponAttachedToRagdoll && (!Actor.dead || staggerDefiantFightBack) && Actor.HasUnholsteredWeapon() && Actor.activeWeapon != null)
                     {
-                        CaptureWeaponForRagdollHand(allowDeadWeapon: false);
+                        CaptureWeaponForRagdollHand(allowDeadWeapon: staggerDefiantFightBack);
                     }
                     if (weaponAttachedToRagdoll && trackedWeaponParent != null && weaponRagdollHand != null)
                     {
@@ -2683,6 +3227,32 @@ namespace DeliriumRavenfield.Core
                             trackedWeaponParent.SetParent(weaponRagdollHand, false);
                         trackedWeaponParent.localPosition = weaponHandOffsetPos;
                         trackedWeaponParent.localRotation = weaponHandOffsetRot * (blindFireActive ? blindFireTwitchRot : Quaternion.identity);
+
+                        // Visually align the gun barrel toward CurrentAimTarget during deliberate wounded aiming (clamped to
+                        // anatomical wrist twist <= 48 deg) so the player unmistakably sees the barrel swing & aim before shots fire!
+                        if (!blindFireActive && woundedCombat.IsPointingArmActive &&
+                            woundedCombat.VisualAimWeight01 > 0.01f && woundedCombat.CurrentAimTarget != Vector3.zero &&
+                            Actor.activeWeapon != null)
+                        {
+                            Transform muzzle = null;
+                            try { muzzle = Actor.activeWeapon.CurrentMuzzle(); } catch { }
+                            Vector3 barrelFwd = muzzle != null ? muzzle.forward : trackedWeaponParent.forward;
+                            Vector3 fromPos = muzzle != null ? muzzle.position : trackedWeaponParent.position;
+                            Vector3 wantDir = woundedCombat.CurrentAimTarget - fromPos;
+                            if (barrelFwd.sqrMagnitude > 1e-4f && wantDir.sqrMagnitude > 0.04f)
+                            {
+                                barrelFwd.Normalize();
+                                wantDir.Normalize();
+                                float ang = Vector3.Angle(barrelFwd, wantDir);
+                                if (ang > 1f && ang < 115f)
+                                {
+                                    float clampedAng = Mathf.Min(ang, 48f) * woundedCombat.VisualAimWeight01;
+                                    Quaternion delta = Quaternion.FromToRotation(barrelFwd, wantDir);
+                                    Quaternion blended = Quaternion.Slerp(Quaternion.identity, delta, clampedAng / ang);
+                                    trackedWeaponParent.rotation = blended * trackedWeaponParent.rotation;
+                                }
+                            }
+                        }
                     }
                 }
                 else
@@ -2716,6 +3286,7 @@ namespace DeliriumRavenfield.Core
 
         private void BeginBlendBackToStanding(bool fromPhysicsGetUp = false)
         {
+            staggerDefiantFightBack = false;
             if (Actor == null || Actor.ragdoll == null)
             {
                 ReleaseImmediate(restoreGame: true);
@@ -2724,7 +3295,17 @@ namespace DeliriumRavenfield.Core
 
             // Snapshot current Delirium ragdoll bone orientations mapped to animated transforms
             Vector3 hipPos = hips != null ? hips.position : Actor.transform.position;
-            float groundY = runtime.SampleGroundHeight(hipPos, Actor.transform, Actor.transform.position.y);
+            if (Agent != IntPtr.Zero)
+            {
+                var p = new float[3];
+                if (nm_agent_get_part_transform(Agent, 0, p, null) >= 0)
+                    hipPos = ToUnityVec(p);
+            }
+            if (!runtime.FindSafeStandPosition(hipPos, Actor.transform, out Vector3 standPos) &&
+                runtime.TrySampleExactFloorBelow(hipPos + Vector3.up * 0.25f, Actor.transform, 1.50f, out float propFloorY))
+            {
+                standPos = new Vector3(hipPos.x, propFloorY, hipPos.z);
+            }
             Vector3 forward = hips != null ? Vector3.ProjectOnPlane(hips.forward, Vector3.up) : Actor.transform.forward;
             if (forward.sqrMagnitude < 1e-4f) forward = Actor.transform.forward;
 
@@ -2758,7 +3339,10 @@ namespace DeliriumRavenfield.Core
             ReleaseNativeOnly();
             RestoreRagdollRigidbodies();
 
-            Actor.SetPositionAndRotation(new Vector3(hipPos.x, groundY, hipPos.z), Quaternion.LookRotation(forward.normalized, Vector3.up));
+            Actor.SetPositionAndRotation(standPos, Quaternion.LookRotation(forward.normalized, Vector3.up));
+            Patches.RavenfieldPatches.ResetActorFallAndParachuteState(Actor, standPos.y);
+            if (!IsPlayer)
+                Patches.RavenfieldPatches.RecordPostRecoveryFireBlock(Actor, fromPhysicsGetUp ? 0.65f : 0.48f);
             if (Actor.ragdoll.transform != null && Actor.ragdoll.transform != Actor.transform)
             {
                 Actor.ragdoll.transform.localPosition = Vector3.zero;
@@ -2850,7 +3434,17 @@ namespace DeliriumRavenfield.Core
             }
 
             Vector3 hipPos = hips != null ? hips.position : Actor.transform.position;
-            float groundY = runtime.SampleGroundHeight(hipPos + Vector3.up * 0.35f, Actor.transform, Actor.transform.position.y);
+            if (Agent != IntPtr.Zero)
+            {
+                var p = new float[3];
+                if (nm_agent_get_part_transform(Agent, 0, p, null) >= 0)
+                    hipPos = ToUnityVec(p);
+            }
+            if (!runtime.FindSafeStandPosition(hipPos, Actor.transform, out Vector3 standPos) &&
+                runtime.TrySampleExactFloorBelow(hipPos + Vector3.up * 0.25f, Actor.transform, 1.50f, out float propFloorY))
+            {
+                standPos = new Vector3(hipPos.x, propFloorY, hipPos.z);
+            }
 
             // Release Delirium FIRST and restore non-kinematic rigidbodies with zero velocity
             RestoreChestBaseScales();
@@ -2878,7 +3472,7 @@ namespace DeliriumRavenfield.Core
             Actor.wantsToGetUp = false;
 
             // Invoke Ravenfield's native GetUp FIRST (before enabling standing hitboxes), then immediately enforce
-            // exact groundY + facing so Actor.GetUp()'s short 1m raycast & SyncAnimatorPosition never leave the bot floating!
+            // a valid PROJECT_TO_GROUND_MASK + NavMesh standPos so Actor.UpdateMovement never loop-falls!
             ActorGetUpMethod?.Invoke(Actor, null);
             if (!Actor.dead && Actor.HasUnholsteredWeapon() && Actor.activeWeapon != null && !Actor.activeWeapon.gameObject.activeSelf)
                 Actor.activeWeapon.gameObject.SetActive(true);
@@ -2887,7 +3481,10 @@ namespace DeliriumRavenfield.Core
             Transform origParent = ragObjTf != null ? ragObjTf.parent : null;
             if (ragObjTf != null) ragObjTf.SetParent(null, true);
 
-            Actor.SetPositionAndRotation(new Vector3(hipPos.x, groundY, hipPos.z), Quaternion.LookRotation(desiredFacing, Vector3.up));
+            Actor.SetPositionAndRotation(standPos, Quaternion.LookRotation(desiredFacing, Vector3.up));
+            Patches.RavenfieldPatches.ResetActorFallAndParachuteState(Actor, standPos.y);
+            if (!IsPlayer)
+                Patches.RavenfieldPatches.RecordPostRecoveryFireBlock(Actor, 1.45f);
             if (Actor.ragdoll.transform != null && Actor.ragdoll.transform != Actor.transform)
             {
                 Actor.ragdoll.transform.localPosition = Vector3.zero;
@@ -2897,7 +3494,7 @@ namespace DeliriumRavenfield.Core
             if (ragObjTf != null) ragObjTf.SetParent(origParent, true);
 
             if (config.DebugLog.Value)
-                Plugin.Log.LogInfo($"[Delirium] HandBackToRavenfieldGetUp {Actor.name} (faceUp={faceUp}, groundY={groundY:F2}, fallenElapsed={fallenElapsed:F2}s)");
+                Plugin.Log.LogInfo($"[Delirium] HandBackToRavenfieldGetUp {Actor.name} (faceUp={faceUp}, standPos={standPos:F2}, fallenElapsed={fallenElapsed:F2}s)");
         }
 
         public void FreezeDeadCorpse()
@@ -2994,7 +3591,8 @@ namespace DeliriumRavenfield.Core
                 : "";
             string woundTag = !string.IsNullOrEmpty(activeWoundedBehavior) ? $" Beh={activeWoundedBehavior}" : "";
             string agonyTag = deathAgonyActive ? $" Agony=S{deathAgonyStyle}({deathAgonyElapsed:F1}/{deathAgonyDuration:F1}s)" : "";
-            return $"Phase={Phase}{woundTag}{dyingTag}{agonyTag} | Bal={bal} Fall={fall} Catch={cf} Cnt={contacts} Dead={dead} | v={lastComVel.magnitude:F2}m/s";
+            string srcTag = !string.IsNullOrEmpty(LastTakeoverReason) ? $" Src={LastTakeoverReason}" : "";
+            return $"Phase={Phase}{srcTag}{woundTag}{dyingTag}{agonyTag} | Bal={bal} Fall={fall} Catch={cf} Cnt={contacts} Dead={dead} | v={lastComVel.magnitude:F2}m/s";
         }
 
         public string RunSetupCheck()
@@ -3204,12 +3802,12 @@ namespace DeliriumRavenfield.Core
 
         private float ConsumeBurstBudget(float desiredImpulse)
         {
-            float cap = Mathf.Max(config.MaxBurstImpulse.Value, 80f);
+            float cap = Mathf.Max(config.MaxBurstImpulse.Value, 180f);
             float remaining = Mathf.Max(0f, cap - burstImpulseUsed);
             if (remaining < desiredImpulse)
             {
-                // Soft-knee floor (38%, up to 22 Ns) so sustained SMG/AR/LMG bursts still visibly jolt every bullet like Playroom
-                float floorImp = Mathf.Min(desiredImpulse * 0.38f, 22f);
+                // Generous soft-knee floor (55%, up to 28 Ns) so rapid follow-up rounds visibly push the body back without flinging
+                float floorImp = Mathf.Min(desiredImpulse * 0.55f, 28f);
                 float granted = Mathf.Max(remaining, floorImp);
                 burstImpulseUsed = Mathf.Min(cap, burstImpulseUsed + granted);
                 return granted;
@@ -3219,36 +3817,250 @@ namespace DeliriumRavenfield.Core
             return desiredImpulse;
         }
 
-        private void ApplyNaturalDistributedImpulse(int hitPart, Vector3 hitPoint, Vector3 dir, float totalImpulse, out float localImpulse, out float torsoImpulse)
+        /// <summary>
+        /// Clamps a reported Unity hit point to the live Delirium part's physical capsule radius.
+        /// Prevents stale/offset standing hitboxes on staggering or fallen bots from creating massive phantom
+        /// lever-arm torques (r x I) or 10x shock_spin spikes that fling the body in the wrong direction.
+        /// </summary>
+        private Vector3 ClampPointToLivePart(int hitPart, Vector3 worldPoint)
+        {
+            if (Agent == IntPtr.Zero) return worldPoint;
+            int k = Mathf.Clamp(hitPart, 0, 20);
+            var pArr = new float[3];
+            if (nm_agent_get_part_transform(Agent, k, pArr, null) < 0)
+                return worldPoint;
+
+            Vector3 partCenter = ToUnityVec(pArr);
+            bool isCore = k == 0 || (k >= 7 && k <= 10);
+            float maxRadius = (isCore ? 0.13f : 0.085f) * Mathf.Max(scale, 0.5f);
+            Vector3 offset = worldPoint - partCenter;
+            float sqr = offset.sqrMagnitude;
+            if (sqr > maxRadius * maxRadius)
+            {
+                return partCenter + offset * (maxRadius / Mathf.Sqrt(sqr));
+            }
+            return worldPoint;
+        }
+
+        /// <summary>
+        /// Damps any abnormal pin-release residual COM velocity spike when transitioning out of partial-ragdoll keyframing.
+        /// </summary>
+        private void ClampExcessRagdollVelocity(float maxHorizSpeed, float maxUpSpeed)
+        {
+            if (Agent == IntPtr.Zero) return;
+            var comV = new float[3];
+            nm_agent_get_com(Agent, null, comV);
+            Vector3 v = ToUnityVec(comV);
+            Vector3 horiz = new Vector3(v.x, 0f, v.z);
+            Vector3 dv = Vector3.zero;
+            float hSpeed = horiz.magnitude;
+            if (hSpeed > maxHorizSpeed)
+                dv += horiz * ((maxHorizSpeed / hSpeed) - 1f);
+            if (v.y > maxUpSpeed)
+                dv.y = maxUpSpeed - v.y;
+            if (dv.sqrMagnitude > 1e-4f)
+                nm_agent_add_velocity(Agent, ToNmVec(dv));
+        }
+
+        private void SendCleanLeanInDirection(Vector3 unityDir, float leanAmount)
+        {
+            if (Agent == IntPtr.Zero || WorldEntry == null || leanAmount <= 0.01f) return;
+            Vector3 flatDir = Vector3.ProjectOnPlane(unityDir, Vector3.up);
+            if (flatDir.sqrMagnitude < 1e-4f) return;
+            flatDir.Normalize();
+            float clampedLean = Mathf.Clamp(leanAmount, 0.10f, 0.72f);
+            var icL = System.Globalization.CultureInfo.InvariantCulture;
+            nm_msg_send_text(Agent, WorldEntry.World, string.Format(icL,
+                "leanInDirection start=true applyAsForce=true dir={0:F3},{1:F3},0 leanAmount={2:F2}",
+                flatDir.x, flatDir.z, clampedLean));
+        }
+
+        private Vector3 ResolveShotFallbackDirection(DamageInfo info, Vector3 hitPoint)
+        {
+            if (info.sourceActor != null)
+            {
+                Vector3 fromShooter = hitPoint - info.sourceActor.CenterPosition();
+                if (fromShooter.sqrMagnitude > 1e-4f)
+                    return fromShooter.normalized;
+            }
+            return Actor != null ? -Actor.transform.forward : Vector3.back;
+        }
+
+        private Vector3 ComputeShotStaggerDirection(Vector3 bulletDir, int hitPart)
+        {
+            Vector3 flat = Vector3.ProjectOnPlane(bulletDir, Vector3.up);
+            if (flat.sqrMagnitude < 1e-4f)
+                flat = Actor != null ? -Vector3.ProjectOnPlane(Actor.transform.forward, Vector3.up) : Vector3.back;
+            if (flat.sqrMagnitude < 1e-4f) flat = Vector3.forward;
+            flat.Normalize();
+
+            // Natural anatomical deflection from off-center limb/shoulder impacts:
+            // - Left shoulder/arm (13..16): twists left side back -> slight stumble deflection right (+yaw)
+            // - Right shoulder/arm (17..20): twists right side back -> slight stumble deflection left (-yaw)
+            // - Left leg (1..3): weight shifts toward buckling left leg
+            // - Right leg (4..6): weight shifts toward buckling right leg
+            float yawOffsetDeg = 0f;
+            if (hitPart >= 13 && hitPart <= 16)
+                yawOffsetDeg = UnityEngine.Random.Range(8f, 15f);
+            else if (hitPart >= 17 && hitPart <= 20)
+                yawOffsetDeg = -UnityEngine.Random.Range(8f, 15f);
+            else if (hitPart >= 1 && hitPart <= 6 && Actor != null)
+            {
+                Vector3 sideVec = Vector3.ProjectOnPlane(Actor.transform.right, Vector3.up);
+                if (sideVec.sqrMagnitude > 1e-4f)
+                {
+                    sideVec.Normalize();
+                    Vector3 buckleSide = (hitPart <= 3) ? -sideVec : sideVec;
+                    flat = (flat + buckleSide * 0.24f).normalized;
+                }
+            }
+
+            if (Mathf.Abs(yawOffsetDeg) > 0.1f)
+            {
+                flat = (Quaternion.Euler(0f, yawOffsetDeg, 0f) * flat).normalized;
+            }
+            return flat;
+        }
+
+        /// <summary>
+        /// Smoothly brakes opposing sprint momentum on the INITIAL standing hit via centered pelvis+chest impulse
+        /// (never kicking grounded feet via nm_agent_add_velocity, which caused floor-friction catapult bounces).
+        /// </summary>
+        private void BrakeCounterRunningVelocity(Vector3 bulletDir, float power01)
+        {
+            if (Agent == IntPtr.Zero || power01 < 0.22f) return;
+            Vector3 flatBullet = Vector3.ProjectOnPlane(bulletDir, Vector3.up);
+            if (flatBullet.sqrMagnitude < 1e-4f) return;
+            flatBullet.Normalize();
+
+            var comV = new float[3];
+            nm_agent_get_com(Agent, null, comV);
+            Vector3 curFlatVel = Vector3.ProjectOnPlane(ToUnityVec(comV), Vector3.up);
+            float alongBullet = Vector3.Dot(curFlatVel, flatBullet);
+            if (alongBullet < -1.10f)
+            {
+                float brakeFrac = Mathf.Lerp(0.22f, 0.55f, Mathf.Clamp01(power01));
+                float brakeImp = Mathf.Min((-alongBullet) * brakeFrac * 24f, 28f);
+                var pPelvis = new float[3];
+                var pChest = new float[3];
+                if (nm_agent_get_part_transform(Agent, 0, pPelvis, null) >= 0)
+                    nm_agent_apply_impulse(Agent, 0, pPelvis, ToNmVec(flatBullet * (brakeImp * 0.55f)));
+                if (nm_agent_get_part_transform(Agent, 10, pChest, null) >= 0)
+                    nm_agent_apply_impulse(Agent, 10, pChest, ToNmVec(flatBullet * (brakeImp * 0.45f)));
+            }
+        }
+
+        private float RollSignedSpinePainMultiplier(int hitPart, Vector3 bulletDir, float power01, bool isDyingStagger)
+        {
+            bool fromFront = true;
+            if (Actor != null)
+            {
+                Vector3 fwd = Vector3.ProjectOnPlane(Actor.transform.forward, Vector3.up);
+                Vector3 flatDir = Vector3.ProjectOnPlane(bulletDir, Vector3.up);
+                if (fwd.sqrMagnitude > 1e-4f && flatDir.sqrMagnitude > 1e-4f)
+                    fromFront = Vector3.Dot(-flatDir.normalized, fwd.normalized) >= -0.15f;
+            }
+
+            float r = UnityEngine.Random.value;
+            bool isUpperChestOrShoulder = hitPart == 9 || hitPart == 10 || (hitPart >= 13 && hitPart <= 20);
+            bool isStomach = hitPart == 7 || hitPart == 8;
+
+            if (isUpperChestOrShoulder && fromFront)
+            {
+                // Front chest/heart/shoulder shot: ~55% unmistakable backward chest arch, ~25% upright shock brace, ~20% forward hunch
+                if (r < 0.55f)
+                    return -Mathf.Lerp(isDyingStagger ? 1.35f : 1.15f, isDyingStagger ? 2.15f : 1.95f, power01);
+                if (r < 0.80f)
+                    return UnityEngine.Random.Range(-0.45f, 0.12f);
+                return Mathf.Lerp(isDyingStagger ? 1.05f : 0.85f, isDyingStagger ? 1.85f : 1.65f, power01);
+            }
+            if (isStomach)
+            {
+                // Stomach shot: ~45% gut-fold forward, ~30% upright side-guard/grit, ~25% startled arch-back gasp
+                if (r < 0.25f && fromFront)
+                    return -Mathf.Lerp(0.95f, 1.55f, power01);
+                if (r < 0.55f)
+                    return UnityEngine.Random.Range(-0.30f, 0.15f);
+                return Mathf.Lerp(1.10f, 2.05f, power01);
+            }
+            // Limb / back hits: varied upright shock, subtle lean-back, or mild forward stagger (never hunched every time!)
+            if (r < 0.45f)
+                return -Mathf.Lerp(0.65f, 1.35f, power01);
+            if (r < 0.78f)
+                return UnityEngine.Random.Range(-0.25f, 0.20f);
+            return Mathf.Lerp(0.75f, 1.45f, power01);
+        }
+
+        private void ApplyNaturalDistributedImpulse(int hitPart, Vector3 hitPoint, Vector3 dir, float totalImpulse, out float localImpulse, out float torsoImpulse, bool standingAlive = false)
         {
             localImpulse = 0f;
             torsoImpulse = 0f;
             if (Agent == IntPtr.Zero || totalImpulse <= 0.01f) return;
 
             hitPart = Mathf.Clamp(hitPart, 0, 20);
+            if (dir.sqrMagnitude < 1e-4f) dir = Vector3.forward;
+            dir.Normalize();
+
+            // On grounded / fallen / dead bodies, prevent steep downward shots from hammering into the floor plane
+            // (deep floor penetration resolution causes unrealistic upward/sideways rubber-ball pops!).
+            if (!standingAlive && dir.y < -0.18f)
+            {
+                Vector3 horiz = new Vector3(dir.x, 0f, dir.z);
+                if (horiz.sqrMagnitude > 1e-4f)
+                {
+                    dir = (horiz.normalized + Vector3.up * -0.18f).normalized;
+                }
+                else
+                {
+                    dir = Vector3.down * 0.35f;
+                    totalImpulse *= 0.45f;
+                }
+            }
+
+            // Clamp hit point to the live Delirium part's capsule so stale hitboxes NEVER create phantom lever-arm flings
+            Vector3 safeHitPoint = ClampPointToLivePart(hitPart, hitPoint);
+
+            // Soft velocity-saturation cap: keeps repeated gunfire visibly pushing the body back along `dir` up to natural
+            // knockback speeds (~5.6 m/s standing, ~4.4 m/s fallen) while still preventing extreme modded-gun launches.
+            var comV = new float[3];
+            nm_agent_get_com(Agent, null, comV);
+            Vector3 curVel = ToUnityVec(comV);
+            float alongDir = Vector3.Dot(curVel, dir);
+            float curHorizSpeed = new Vector2(curVel.x, curVel.z).magnitude;
+            float speedCap = standingAlive ? 5.6f : 4.4f;
+            float satT = Mathf.Clamp01(Mathf.Max((alongDir - speedCap * 0.65f) / (speedCap * 0.65f), (curHorizSpeed - 6.8f) / 3.5f));
+
             float partMass = partMasses[hitPart] > 0.05f ? partMasses[hitPart] : 3f;
             bool isCore = hitPart == 0 || (hitPart >= 7 && hitPart <= 10);
+            bool isLeg = hitPart >= 1 && hitPart <= 6;
 
-            // Playroom-style localized impact: put 78-90% directly onto the struck part at hitPoint so shoulders twist,
-            // arms/legs kick back, and head snaps cleanly on each bullet; only excess above maxDeltaV overflows to torso!
-            float maxDeltaV = isCore ? config.MaxLimbDeltaV.Value * 0.95f : config.MaxLimbDeltaV.Value;
+            // Balance localized hit-whip against strong coherent COM pushback (45-50% standing, 32-35% fallen/dead)
+            // so repeated shots unmistakably shove the whole body back along the bullet travel direction!
+            float maxDeltaV = isCore ? config.MaxLimbDeltaV.Value * 0.92f : config.MaxLimbDeltaV.Value * 0.95f;
             float maxLocalByMass = partMass * maxDeltaV;
-            float preferredLocalShare = hitPart == 12 ? 0.78f : (isCore ? 0.90f : 0.82f);
+            float preferredLocalShare;
+            if (standingAlive)
+            {
+                preferredLocalShare = hitPart == 12 ? 0.54f : (isCore ? 0.50f : (isLeg ? 0.54f : 0.56f));
+            }
+            else
+            {
+                preferredLocalShare = hitPart == 12 ? 0.66f : (isCore ? 0.68f : 0.66f);
+            }
 
-            localImpulse = Mathf.Min(totalImpulse * preferredLocalShare, maxLocalByMass);
-            torsoImpulse = Mathf.Max(0f, totalImpulse - localImpulse);
+            localImpulse = Mathf.Min(totalImpulse * preferredLocalShare, maxLocalByMass) * Mathf.Lerp(1f, 0.72f, satT);
+            torsoImpulse = Mathf.Max(0f, totalImpulse - Mathf.Min(totalImpulse * preferredLocalShare, maxLocalByMass)) * Mathf.Lerp(1f, 0.48f, satT);
 
             if (localImpulse > 0.1f)
             {
-                nm_agent_apply_impulse(Agent, hitPart, ToNmVec(hitPoint), ToNmVec(dir * localImpulse));
+                nm_agent_apply_impulse(Agent, hitPart, ToNmVec(safeHitPoint), ToNmVec(dir * localImpulse));
             }
 
             if (torsoImpulse > 0.1f)
             {
-                // Route transferred momentum by hit zone to produce BOTH natural torso pitch AND whole-body backward stagger steps:
-                // - Upper body (chest/shoulders/arms/head): 60% Chest (10) + 40% Pelvis (0) so the whole center of mass
-                //   accelerates backward enough to force 2-4 authentic Delirium stumbling steps instead of leaning in place!
-                // - Gut / pelvis (0, 7, 8): 65% Pelvis (0) + 35% MidSpine (9) so the soldier doubles over and stumbles back.
+                // Route transferred momentum by hit zone to produce BOTH natural torso pitch AND whole-body directional stagger steps:
+                // - Upper body (chest/shoulders/arms/head): 55% Chest (10) + 45% Pelvis (0) so COM accelerates along bullet dir!
+                // - Gut / pelvis (0, 7, 8): 65% Pelvis (0) + 35% MidSpine (9) so the soldier doubles over and stumbles along bullet dir.
                 // - Legs (1..6): 80% Pelvis (0) + 20% Spine0 (7) to sweep legs out naturally.
                 var pA = new float[3];
                 var pB = new float[3];
@@ -3256,9 +4068,9 @@ namespace DeliriumRavenfield.Core
                 float shareA;
                 if (hitPart >= 9)
                 {
-                    partA = 10; partB = 0; shareA = 0.60f;
+                    partA = 10; partB = 0; shareA = standingAlive ? 0.55f : 0.60f;
                 }
-                else if (hitPart >= 1 && hitPart <= 6)
+                else if (isLeg)
                 {
                     partA = 0; partB = 7; shareA = 0.80f;
                 }
@@ -3273,7 +4085,7 @@ namespace DeliriumRavenfield.Core
                 if (nm_agent_get_part_transform(Agent, partA, pA, null) >= 0)
                     nm_agent_apply_impulse(Agent, partA, pA, ToNmVec(dir * impA));
                 else
-                    nm_agent_apply_push(Agent, ToNmVec(hitPoint), ToNmVec(dir * impA));
+                    nm_agent_apply_push(Agent, ToNmVec(safeHitPoint), ToNmVec(dir * impA));
 
                 if (impB > 0.1f && nm_agent_get_part_transform(Agent, partB, pB, null) >= 0)
                     nm_agent_apply_impulse(Agent, partB, pB, ToNmVec(dir * impB));
@@ -3383,10 +4195,10 @@ namespace DeliriumRavenfield.Core
 
             if (deathAgonyStyle == 1)
             {
-                // Style 1: Clearly curl knees & clutch arms inward in pain (bodyFoetal), then weaken
-                float stiff = (fading ? 4.8f : 9.0f) * Mathf.Lerp(0.72f, 1.15f, (inten - 0.3f) / 1.2f);
-                float damp = fading ? 1.05f : 0.85f;
-                float twist = (fading ? 0.30f : 0.58f) * inten;
+                // Style 1: Heavy subtle fetal curl / knee draw-in (GTA IV / RDR2 grounded weight, no thrashing)
+                float stiff = (fading ? 3.2f : 5.6f) * Mathf.Lerp(0.70f, 1.15f, (inten - 0.3f) / 1.2f);
+                float damp = fading ? 1.20f : 1.05f;
+                float twist = (fading ? 0.16f : 0.34f) * inten;
                 string cmd = string.Format(ic,
                     "bodyFoetal start=true stiffness={0:F2} dampingFactor={1:F2} asymmetry={2:F2} backTwist={3:F2}",
                     stiff, damp, deathAgonyAsymmetry, twist);
@@ -3394,35 +4206,35 @@ namespace DeliriumRavenfield.Core
             }
             else if (deathAgonyStyle == 2)
             {
-                // Style 2: Legs limp while arms, shoulders & head reach/twist visibly in agony (bodyWrithe mask=ub)
-                float armS = fading ? 5.0f : 9.0f;
-                float backS = fading ? 4.4f : 7.8f;
-                float armP = fading ? 2.25f : 1.30f;
-                float backP = fading ? 2.65f : 1.60f;
-                float armA = (fading ? 0.42f : 0.92f) * inten;
-                float elbA = (fading ? 0.48f : 1.00f) * inten;
-                float backA = (fading ? 0.24f : 0.56f) * inten;
+                // Style 2: Legs heavy & still while upper torso, head & arms shift weakly in final breath
+                float armS = fading ? 3.0f : 5.4f;
+                float backS = fading ? 2.8f : 4.6f;
+                float armP = fading ? 3.10f : 2.00f;
+                float backP = fading ? 3.50f : 2.40f;
+                float armA = (fading ? 0.18f : 0.42f) * inten;
+                float elbA = (fading ? 0.22f : 0.48f) * inten;
+                float backA = (fading ? 0.10f : 0.24f) * inten;
                 string cmd = string.Format(ic,
-                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness=2.5 armDamping=0.78 backDamping=0.85 legDamping=0.95 armPeriod={2:F2} backPeriod={3:F2} legPeriod=3.2 armAmplitude={4:F2} elbowAmplitude={5:F2} backAmplitude={6:F2} legAmplitude=0.06 kneeAmplitude=0.08 rollOverFlag=false mask=ub",
+                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness=1.8 armDamping=1.05 backDamping=1.10 legDamping=1.20 armPeriod={2:F2} backPeriod={3:F2} legPeriod=4.0 armAmplitude={4:F2} elbowAmplitude={5:F2} backAmplitude={6:F2} legAmplitude=0.04 kneeAmplitude=0.05 rollOverFlag=false mask=ub",
                     armS, backS, armP, backP, armA, elbA, backA);
                 nm_msg_send_text(Agent, WorldEntry.World, cmd);
             }
             else
             {
-                // Style 0: Visible full-body dying writhe (arms, knees, torso & head moving slowly on the ground)
-                float armS = fading ? 4.8f : 8.2f;
-                float backS = fading ? 4.4f : 7.6f;
-                float legS = fading ? 4.2f : 7.4f;
-                float armP = fading ? 2.40f : 1.50f;
-                float backP = fading ? 2.75f : 1.75f;
-                float legP = fading ? 2.85f : 1.85f;
-                float armA = (fading ? 0.38f : 0.80f) * inten;
-                float elbA = (fading ? 0.45f : 0.92f) * inten;
-                float backA = (fading ? 0.26f : 0.60f) * inten;
-                float legA = (fading ? 0.24f : 0.56f) * inten;
-                float kneeA = (fading ? 0.34f : 0.78f) * inten;
+                // Style 0: Slow, heavy full-body dying breath / subtle knee & arm shift before going completely still
+                float armS = fading ? 2.8f : 5.0f;
+                float backS = fading ? 2.6f : 4.5f;
+                float legS = fading ? 2.4f : 4.0f;
+                float armP = fading ? 3.20f : 2.10f;
+                float backP = fading ? 3.50f : 2.45f;
+                float legP = fading ? 3.60f : 2.55f;
+                float armA = (fading ? 0.16f : 0.36f) * inten;
+                float elbA = (fading ? 0.18f : 0.44f) * inten;
+                float backA = (fading ? 0.10f : 0.22f) * inten;
+                float legA = (fading ? 0.08f : 0.18f) * inten;
+                float kneeA = (fading ? 0.12f : 0.30f) * inten;
                 string cmd = string.Format(ic,
-                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness={2:F2} armDamping=0.80 backDamping=0.82 legDamping=0.84 armPeriod={3:F2} backPeriod={4:F2} legPeriod={5:F2} armAmplitude={6:F2} elbowAmplitude={7:F2} backAmplitude={8:F2} legAmplitude={9:F2} kneeAmplitude={10:F2} rollOverFlag=false mask=fb",
+                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness={2:F2} armDamping=1.05 backDamping=1.10 legDamping=1.12 armPeriod={3:F2} backPeriod={4:F2} legPeriod={5:F2} armAmplitude={6:F2} elbowAmplitude={7:F2} backAmplitude={8:F2} legAmplitude={9:F2} kneeAmplitude={10:F2} rollOverFlag=false mask=fb",
                     armS, backS, legS, armP, backP, legP, armA, elbA, backA, legA, kneeA);
                 nm_msg_send_text(Agent, WorldEntry.World, cmd);
             }
@@ -3502,29 +4314,53 @@ namespace DeliriumRavenfield.Core
             nm_agent_set_dead(Agent, 0);
             ApplyEnvironmentReactionsBitmask(enabled: true);
 
-            // Configure Playroom-faithful ShotTask parameters: reachForWound, spine pain, strong backward lean, light stayUpright
+            // Configure GTA IV / RDR2-style heavy ShotTask parameters: reachForWound, signed spine pain, directional stumble, wall slump
             float pwr = shot.Power01;
-            dyingStaggerDir = shot.Direction;
-            dyingLeanAmount = Mathf.Lerp(0.68f, 1.05f, pwr);
+            Vector3 safePoint = ClampPointToLivePart(part, point);
+            dyingStaggerDir = ComputeShotStaggerDirection(shot.Direction, part);
+            dyingLeanAmount = Mathf.Lerp(0.36f, 0.68f, pwr);
             dyingLeanArmed = false;
 
-            nm_agent_set_override(Agent, "shot", "reachForWound", 1f);
-            nm_agent_set_override(Agent, "shot", "timeBeforeReachForWound", 0.06f);
-            nm_agent_set_override(Agent, "shot", "grabHoldTime", dyingStaggerDuration + 1.5f);
-            nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(9.2f, 8.0f, pwr));
-            nm_agent_set_override(Agent, "shot", "spinePainMultiplier", Mathf.Lerp(1.6f, 2.7f, pwr));
-            nm_agent_set_override(Agent, "shot", "useCatchFallOnFall", config.EnableEnvironmentReactions.Value ? 1f : 0f);
-            nm_agent_set_override(Agent, "shot", "timeBeforeCollapseWoundLeg", isLegHit ? 0.25f : 1.0f);
-            nm_agent_set_override(Agent, "stayUpright", "stiffness", isLegHit ? 0.8f : Mathf.Lerp(1.6f, 0.9f, pwr));
-            nm_agent_set_override(Agent, "leanInDirection", "leanAmount", dyingLeanAmount);
-            nm_agent_set_override(Agent, "shotRelax", "relaxPeriod", dyingStaggerDuration * 0.6f);
+            BrakeCounterRunningVelocity(shot.Direction, pwr);
 
-            // Apply strong whole-body backward stagger impulse (52..88 N*s scaled by ShotForceScale) so the soldier
-            // visibly stumbles 2-4 steps backwards in the bullet direction while clutching the bleeding wound!
-            float minStaggerImp = Mathf.Lerp(52f, 86f, pwr) * config.ShotForceScale.Value;
-            float desiredImpulse = Mathf.Max(shot.TotalImpulse * Mathf.Lerp(1.05f, 1.30f, pwr), minStaggerImp) * rapidScale;
+            // Roll defiant last-stand ("ฮึดสู้"): clutch fatal chest/stomach wound with left hand while raising gun arm to fire back!
+            bool suppressCombat = Plugin.LodManager != null && Plugin.LodManager.IsSuppressingWoundedCombat(Actor);
+            bool canDefiantLastStand = !IsPlayer && !suppressCombat && !isLegHit && !blindFireActive &&
+                                       (HealthState == null || !HealthState.RightArmRuined) &&
+                                       woundedCombat.HasUsableFirearm(allowDead: true);
+            staggerDefiantFightBack = canDefiantLastStand && (UnityEngine.Random.value <= 0.42f);
+            if (staggerDefiantFightBack)
+            {
+                // Cancel pending startled blind-fire so the deferred weapon stays in hand for defiant aimed last-stand!
+                blindFirePendingStart = false;
+                woundedCombat.Reset();
+                dyingStaggerDuration = Mathf.Max(dyingStaggerDuration, 2.3f);
+                if (!weaponAttachedToRagdoll)
+                    CaptureWeaponForRagdollHand(allowDeadWeapon: true);
+            }
+
+            nm_agent_set_override(Agent, "shot", "reachForWound", 1f);
+            nm_agent_set_override(Agent, "shot", "timeBeforeReachForWound", 0.08f);
+            nm_agent_set_override(Agent, "shot", "grabHoldTime", dyingStaggerDuration + 1.5f);
+            nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(9.6f, 8.0f, pwr));
+            nm_agent_set_override(Agent, "shot", "noReachRight", staggerDefiantFightBack ? 1f : 0f);
+            nm_agent_set_override(Agent, "shot", "useHeadLook", staggerDefiantFightBack ? 1f : 0f);
+            float dyingPain = staggerDefiantFightBack
+                ? -UnityEngine.Random.Range(0.65f, 1.15f)
+                : RollSignedSpinePainMultiplier(part, shot.Direction, pwr, isDyingStagger: true);
+            nm_agent_set_override(Agent, "shot", "spinePainMultiplier", dyingPain);
+            nm_agent_set_override(Agent, "shot", "useCatchFallOnFall", config.EnableEnvironmentReactions.Value ? 1f : 0f);
+            nm_agent_set_override(Agent, "shot", "timeBeforeCollapseWoundLeg", isLegHit ? 0.20f : 0.85f);
+            nm_agent_set_override(Agent, "stayUpright", "stiffness", isLegHit ? 0.75f : Mathf.Lerp(1.8f, 0.95f, pwr));
+            nm_agent_set_override(Agent, "leanInDirection", "leanAmount", dyingLeanAmount);
+            nm_agent_set_override(Agent, "shotRelax", "relaxPeriod", dyingStaggerDuration * 0.65f);
+
+            // Grounded heavy directional stagger impulse (36..62 N*s scaled by ShotForceScale) so the soldier
+            // stumbles 2-3 heavy steps along the bullet direction clutching the wound without getting launched off their feet!
+            float minStaggerImp = Mathf.Lerp(36f, 62f, pwr) * config.ShotForceScale.Value;
+            float desiredImpulse = Mathf.Max(shot.TotalImpulse * Mathf.Lerp(0.98f, 1.22f, pwr), minStaggerImp) * rapidScale;
             float budgeted = ConsumeBurstBudget(desiredImpulse);
-            ApplyNaturalDistributedImpulse(part, point, shot.Direction, budgeted, out float sLocal, out float sTorso);
+            ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, budgeted, out float sLocal, out float sTorso, standingAlive: true);
             WeaponForceNormalizer.RecordTelemetry(shot, budgeted, sLocal, sTorso, part);
 
             // Launch native NM ShotTask:
@@ -3533,8 +4369,16 @@ namespace DeliriumRavenfield.Core
             // - Leg hits start at nmHealth=78 + shotRelax + injury so the wounded leg buckles immediately.
             lastShotTaskTime = Time.time;
             float initNmHealth = isLegHit ? 78f : 118f;
-            nm_agent_task_shot_force(Agent, WorldEntry.World, shot.WeaponSet, part, ToNmVec(point), ToNmVec(shot.Direction), initNmHealth, shot.TaskForce);
+            nm_agent_task_shot_force(Agent, WorldEntry.World, shot.WeaponSet, part, ToNmVec(safePoint), ToNmVec(shot.Direction), initNmHealth, shot.TaskForce);
             nm_agent_set_dead(Agent, 0);
+            SendCleanLeanInDirection(dyingStaggerDir, dyingLeanAmount);
+
+            // Enable RDR2/GTA IV wall/obstacle slump reaction while stumbling backward into walls, pillars, or desks!
+            if (config.EnableEnvironmentReactions.Value)
+            {
+                nm_msg_send_text(Agent, WorldEntry.World,
+                    "balancerCollisionsReaction start=true numStepsTillSlump=2 stable2SlumpTime=0.75 impactLegStiffReduction=0.45 slumpLegStiffReduction=0.85 slumpLegStiffRate=1.4");
+            }
 
             if (isLegHit)
             {
@@ -3561,7 +4405,8 @@ namespace DeliriumRavenfield.Core
             ScheduleDeathAgonyIfEligible(part, isCriticalOrHeadshot: false, isExplosion: false);
 
             Phase = RagdollPhase.DyingStagger;
-            TryTriggerReflexBlindFire(isDeathShot: true);
+            if (!staggerDefiantFightBack)
+                TryTriggerReflexBlindFire(isDeathShot: true);
             if (config.DebugLog.Value)
                 Plugin.Log.LogInfo($"[Delirium] DyingStagger started for {Actor.name} (part={part}, dur={dyingStaggerDuration:F2}s, imp={budgeted:F1} Ns)");
         }
@@ -3569,38 +4414,48 @@ namespace DeliriumRavenfield.Core
         private void ApplyDyingFollowUpShot(NormalizedShot shot, int part, Vector3 point, bool isCritical, float rapidScale)
         {
             dyingFollowUpHits++;
-            EmitImpactBlood(point, shot.Direction, heavy: true);
+            Vector3 safePoint = ClampPointToLivePart(part, point);
+            EmitImpactBlood(safePoint, shot.Direction, heavy: true);
 
             bool fatalHeadshot = isCritical || part == 12;
             bool exceededHits = dyingFollowUpHits >= Mathf.Max(config.DyingStaggerMaxFollowUpHits.Value, 1);
 
             if (fatalHeadshot || exceededHits)
             {
-                // Finishing shot or headshot: cut DyingStagger short and collapse immediately with full impulse!
+                // Finishing shot or headshot: cut DyingStagger short and collapse immediately with clean directional impulse!
                 TransitionDyingStaggerToCollapse(immediateLimp: true, cancelAgony: fatalHeadshot);
-                float finishDesired = shot.TotalImpulse * Mathf.Lerp(0.95f, 1.25f, shot.Power01) * rapidScale;
+                float finishDesired = shot.TotalImpulse * Mathf.Lerp(0.82f, 1.05f, shot.Power01) * rapidScale;
                 float finishBudgeted = ConsumeBurstBudget(finishDesired);
-                ApplyNaturalDistributedImpulse(part, point, shot.Direction, finishBudgeted, out float fLocal, out float fTorso);
+                ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, finishBudgeted, out float fLocal, out float fTorso);
                 WeaponForceNormalizer.RecordTelemetry(shot, finishBudgeted, fLocal, fTorso, part);
                 return;
             }
 
-            // Additional stagger/recoil mid-dying: re-trigger ShotTask next_hit + crisp Playroom localized punch
-            float recoilDesired = shot.TotalImpulse * 0.85f * rapidScale;
+            // Additional stagger/recoil mid-dying: punchy knockback + cleanly redirect stumble along follow-up shot!
+            bool stillStanding = nm_agent_has_fallen(Agent) == 0 && nm_agent_is_balancing(Agent) == 1;
+            float recoilDesired = Mathf.Max(shot.TotalImpulse * 0.96f, Mathf.Lerp(32f, 54f, shot.Power01) * config.ShotForceScale.Value) * rapidScale;
             float recoilBudgeted = ConsumeBurstBudget(recoilDesired);
-            ApplyNaturalDistributedImpulse(part, point, shot.Direction, recoilBudgeted, out float rLocal, out float rTorso);
+            ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, recoilBudgeted, out float rLocal, out float rTorso, standingAlive: stillStanding);
             WeaponForceNormalizer.RecordTelemetry(shot, recoilBudgeted, rLocal, rTorso, part);
+
+            dyingStaggerDir = ComputeShotStaggerDirection(shot.Direction, part);
+            dyingLeanAmount = Mathf.Lerp(0.38f, 0.66f, shot.Power01);
+            dyingLeanArmed = !stillStanding;
 
             float now = Time.time;
             if (now - lastShotTaskTime >= 0.035f)
             {
                 lastShotTaskTime = now;
-                nm_agent_task_shot_force(Agent, WorldEntry.World, shot.WeaponSet, part, ToNmVec(point), ToNmVec(shot.Direction), 64f, shot.TaskForce);
+                nm_agent_set_override(Agent, "leanInDirection", "leanAmount", dyingLeanAmount);
+                nm_agent_set_override(Agent, "shot", "spinePainMultiplier", RollSignedSpinePainMultiplier(part, shot.Direction, shot.Power01, isDyingStagger: true));
+                nm_agent_task_shot_force(Agent, WorldEntry.World, shot.WeaponSet, part, ToNmVec(safePoint), ToNmVec(shot.Direction), 64f, shot.TaskForce);
                 nm_agent_set_dead(Agent, 0);
+                if (stillStanding)
+                    SendCleanLeanInDirection(dyingStaggerDir, dyingLeanAmount);
             }
 
             ApplyLimbInjuryIfApplicable(part, 0.35f);
-            CaptureWoundLocalAnchor(part, point, -shot.Direction);
+            CaptureWoundLocalAnchor(part, safePoint, -shot.Direction);
             dyingBleedNextPulse = Mathf.Min(dyingBleedNextPulse, dyingBleedTimer + 0.06f);
             // Slightly shorten remaining stagger time on each follow-up hit
             dyingStaggerDuration = Mathf.Min(dyingStaggerDuration, dyingStaggerElapsed + 0.95f);
@@ -3608,6 +4463,16 @@ namespace DeliriumRavenfield.Core
 
         private void TransitionDyingStaggerToCollapse(bool immediateLimp, bool cancelAgony)
         {
+            if (staggerDefiantFightBack)
+            {
+                staggerDefiantFightBack = false;
+                if (Agent != IntPtr.Zero && WorldEntry != null)
+                    woundedCombat.StopPointArm(Agent, WorldEntry.World);
+                if (blindFireDeferredSlot >= 0)
+                    StopBlindFire(dropIfDead: true);
+                else
+                    RestoreWeaponParentTransform();
+            }
             if (cancelAgony)
             {
                 ResetDeathAgonyState();
@@ -3629,14 +4494,15 @@ namespace DeliriumRavenfield.Core
                 return;
             }
 
-            // Muscle-driven collapse: keep env reactions (NM_XR_WALL / NM_XR_LEDGE / rollDownStairs) alive while falling
-            // and trigger a weakened catchFall + shotRelax so hands brace against walls/floor naturally before expiring!
+            // Muscle-driven collapse: keep env reactions (NM_XR_WALL / NM_XR_LEDGE / rollDownStairs) alive while falling,
+            // buckle legs (legsStiffness=2.8) while hands instinctively catch the wall/floor as strength drains smoothly!
             dyingCollapseActive = true;
             MarkDead(keepEntryBlend: false, keepEnvReactions: true);
             if (Agent != IntPtr.Zero && WorldEntry != null)
             {
-                nm_msg_send_text(Agent, WorldEntry.World, "catchFall start=true armsStiffness=7.2 torsoStiffness=6.2 legsStiffness=3.8");
-                nm_msg_send_text(Agent, WorldEntry.World, "shotRelax relaxPeriod=0.70");
+                nm_msg_send_text(Agent, WorldEntry.World,
+                    "catchFall start=true armsStiffness=8.4 torsoStiffness=6.6 legsStiffness=2.8 forwardMaxArmOffset=0.80 backwardsMinArmOffset=-0.20 zAxisSpinReduction=0.65 useHeadLook=true");
+                nm_msg_send_text(Agent, WorldEntry.World, "shotRelax relaxPeriod=0.85");
             }
             if (config.DebugLog.Value)
                 Plugin.Log.LogInfo($"[Delirium] DyingStagger -> Muscle Collapse for {Actor?.name} (staggered {dyingStaggerElapsed:F2}s)");
@@ -3732,6 +4598,7 @@ namespace DeliriumRavenfield.Core
 
         private void ResetDyingStaggerState()
         {
+            staggerDefiantFightBack = false;
             dyingStaggerElapsed = 0f;
             dyingStaggerDuration = 0f;
             dyingRelaxTriggered = false;
@@ -3794,7 +4661,7 @@ namespace DeliriumRavenfield.Core
             float horizDist = Vector2.Distance(new Vector2(lastComPos.x, lastComPos.z), new Vector2(anchor.x, anchor.z));
             float dropBelowAnchor = anchor.y - lastComPos.y;
             // Re-anchor when traveling near the edge of the sampled BVH bubble (e.g. rolling down long stairs or blown off a tower)
-            if (horizDist < 8.5f * scale && dropBelowAnchor < 6.0f * scale) return;
+            if (horizDist < 8.5f * scale && dropBelowAnchor < 3.5f * scale) return;
 
             float groundY = runtime.SampleGroundHeight(lastComPos + Vector3.up * 0.4f, Actor.transform, anchor.y);
             int sceneId = Actor.gameObject.scene.GetHashCode();
@@ -3820,11 +4687,15 @@ namespace DeliriumRavenfield.Core
 
         public bool TryDeferWeaponDropForBlindFire(Weapon w, int slot)
         {
-            if (!config.EnableBlindFire.Value || IsPlayer || !IsEligibleBlindFireWeapon(w))
+            bool allowForDyingStand = config.EnableDyingStagger.Value && !IsPlayer;
+            if ((!config.EnableBlindFire.Value && !allowForDyingStand) || IsPlayer || !IsEligibleBlindFireWeapon(w))
                 return false;
             if (blindFireActive || blindFireWeapon != null)
                 return false;
-            if (UnityEngine.Random.value > config.BlindFireChance.Value)
+            float deferChance = Mathf.Max(
+                config.EnableBlindFire.Value ? config.BlindFireChance.Value : 0f,
+                allowForDyingStand ? 0.45f : 0f);
+            if (UnityEngine.Random.value > deferChance)
                 return false;
 
             blindFireWeapon = w;
@@ -3836,15 +4707,25 @@ namespace DeliriumRavenfield.Core
 
         private void TryTriggerReflexBlindFire(bool isDeathShot)
         {
-            if (!config.EnableBlindFire.Value || IsPlayer || Actor == null) return;
+            if (!config.EnableBlindFire.Value || IsPlayer || Actor == null)
+            {
+                if (isDeathShot && blindFirePendingStart && !staggerDefiantFightBack)
+                    StopBlindFire(dropIfDead: true);
+                return;
+            }
             if (blindFireActive) return;
             if (!isDeathShot && blindFireTriggeredThisStagger) return;
 
             Weapon w = null;
             if (blindFirePendingStart && blindFireWeapon != null)
             {
-                w = blindFireWeapon;
                 blindFirePendingStart = false;
+                if (UnityEngine.Random.value > config.BlindFireChance.Value)
+                {
+                    StopBlindFire(dropIfDead: true);
+                    return;
+                }
+                w = blindFireWeapon;
             }
             else if (!isDeathShot && !Actor.dead)
             {
@@ -4014,7 +4895,8 @@ namespace DeliriumRavenfield.Core
             float pitch = UnityEngine.Random.Range(-spread * 0.95f, spread * 0.55f);
             Vector3 wild = (Quaternion.Euler(pitch, yaw, 0f) * baseDir).normalized;
 
-            // Never aim startled blind-fire directly at the player (or attacker): deflect outward/upward if within a 28-deg cone!
+            // Never aim startled accidental discharge near the player (or attacker): deflect strongly outward & skyward (>= 58 deg)
+            // so accidental misfires are unmistakably startled sky/ground shots and NEVER look like instant un-aimed shooting at you!
             Actor avoid = null;
             if (ActorManager.instance != null && ActorManager.instance.player != null && !ActorManager.instance.player.dead)
                 avoid = ActorManager.instance.player;
@@ -4027,13 +4909,13 @@ namespace DeliriumRavenfield.Core
                 if (toAvoid.sqrMagnitude > 0.04f)
                 {
                     toAvoid.Normalize();
-                    if (Vector3.Angle(wild, toAvoid) < 28f)
+                    if (Vector3.Angle(wild, toAvoid) < 58f)
                     {
                         Vector3 side = Vector3.Cross(Vector3.up, toAvoid);
                         if (side.sqrMagnitude < 1e-4f) side = Vector3.right;
                         side.Normalize();
                         float sideSign = (UnityEngine.Random.value < 0.5f) ? -1f : 1f;
-                        Vector3 safeTarget = (toAvoid + side * (sideSign * UnityEngine.Random.Range(0.75f, 1.35f)) + Vector3.up * UnityEngine.Random.Range(0.25f, 0.75f)).normalized;
+                        Vector3 safeTarget = (side * (sideSign * UnityEngine.Random.Range(0.75f, 1.25f)) + Vector3.up * UnityEngine.Random.Range(0.60f, 1.05f)).normalized;
                         wild = safeTarget;
                     }
                 }
@@ -4066,25 +4948,28 @@ namespace DeliriumRavenfield.Core
                 try { w.StopFire(); } catch { }
             }
 
-            // After finishing the 2-4 startled shots while staggering, stop firing and drop naturally onto the floor!
+            // After finishing startled shots: only force collapse if dying, critically low HP, or already losing balance
+            // (never artificially shove a lightly-grazed alive bot onto the floor when its legs can naturally hold!)
             if (forceFall && Agent != IntPtr.Zero && WorldEntry != null)
             {
                 if (Phase == RagdollPhase.ActiveStagger && Actor != null && !Actor.dead)
                 {
-                    nm_msg_send_text(Agent, WorldEntry.World, "stayUpright start=false");
-                    nm_msg_send_text(Agent, WorldEntry.World, "shotRelax relaxPeriod=0.35");
-                    nm_msg_send_text(Agent, WorldEntry.World, "catchFall start=true armsStiffness=6.8 torsoStiffness=5.8 legsStiffness=3.4");
-                    Vector3 fallDir = Vector3.ProjectOnPlane(aliveStaggerDir.sqrMagnitude > 1e-4f ? aliveStaggerDir : -Actor.transform.forward, Vector3.up);
-                    if (fallDir.sqrMagnitude < 1e-4f) fallDir = -Actor.transform.forward;
-                    Vector3 at = hips != null ? hips.position + Vector3.up * 0.25f : lastComPos;
-                    ApplyNaturalDistributedImpulse(10, at, fallDir.normalized, 22f, out _, out _);
+                    float hpFrac = Actor.health / Mathf.Max(Actor.maxHealth, 1f);
+                    bool losingBalance = nm_agent_is_balancing(Agent) == 0 || nm_agent_has_fallen(Agent) == 1;
+                    if (hpFrac < 0.30f || losingBalance)
+                    {
+                        nm_msg_send_text(Agent, WorldEntry.World, "stayUpright start=false");
+                        nm_msg_send_text(Agent, WorldEntry.World, "shotRelax relaxPeriod=0.45");
+                        nm_msg_send_text(Agent, WorldEntry.World,
+                            "catchFall start=true armsStiffness=9.5 torsoStiffness=7.4 legsStiffness=3.4 zAxisSpinReduction=0.60 useHeadLook=true");
+                    }
                 }
                 else if (Phase == RagdollPhase.DyingStagger && !dyingRelaxTriggered)
                 {
                     dyingRelaxTriggered = true;
                     nm_msg_send_text(Agent, WorldEntry.World, "stayUpright start=false");
-                    nm_msg_send_text(Agent, WorldEntry.World, "shotRelax relaxPeriod=0.40");
-                    dyingStaggerDuration = Mathf.Min(dyingStaggerDuration, dyingStaggerElapsed + 0.45f);
+                    nm_msg_send_text(Agent, WorldEntry.World, "shotRelax relaxPeriod=0.45");
+                    dyingStaggerDuration = Mathf.Min(dyingStaggerDuration, dyingStaggerElapsed + 0.50f);
                 }
             }
 
@@ -4229,9 +5114,11 @@ namespace DeliriumRavenfield.Core
         {
             downedFightBackRolled = false;
             downedFightBackActive = false;
+            downedFightBackClutchLeft = false;
             downedFightBackElapsed = 0f;
             downedFightBackMaxBursts = 1;
             downedWritheDuration = 2.0f;
+            downedWritheStyle = 0;
             activeFallenBehaviorActive = false;
             woundedCombat.Reset();
         }
@@ -4242,9 +5129,14 @@ namespace DeliriumRavenfield.Core
             downedFightBackRolled = true;
             downedFightBackElapsed = 0f;
             downedWritheDuration = UnityEngine.Random.Range(1.8f, 2.8f);
+            downedWritheStyle = UnityEngine.Random.Range(0, 5);
+            downedWritheHunch = downedWritheStyle == 1 ? UnityEngine.Random.Range(-0.85f, -0.40f)
+                : (downedWritheStyle == 3 ? UnityEngine.Random.Range(0.30f, 0.65f) : UnityEngine.Random.Range(-0.45f, 0.25f));
+            downedWritheSide = UnityEngine.Random.Range(-0.75f, 0.75f);
             downedFightBackMaxBursts = isIncapacitated ? 999 : UnityEngine.Random.Range(1, 3);
 
             bool rightArmRuined = HealthState != null && HealthState.RightArmRuined;
+            bool leftArmRuined = HealthState != null && HealthState.LeftArmRuined;
             bool eligible = config.EnableDownedFightBack.Value &&
                             !IsPlayer &&
                             Actor != null && !Actor.dead &&
@@ -4252,8 +5144,9 @@ namespace DeliriumRavenfield.Core
                             woundedCombat.HasUsableFirearm();
 
             downedFightBackActive = eligible && (UnityEngine.Random.value <= config.DownedFightBackChance.Value);
+            downedFightBackClutchLeft = downedFightBackActive && !leftArmRuined && (UnityEngine.Random.value <= 0.72f);
             if (config.DebugLog.Value)
-                Plugin.Log.LogInfo($"[Delirium] Downed roll on {Actor?.name}: fightBack={downedFightBackActive} (incap={isIncapacitated}, maxBursts={downedFightBackMaxBursts})");
+                Plugin.Log.LogInfo($"[Delirium] Downed roll on {Actor?.name}: fightBack={downedFightBackActive} clutchL={downedFightBackClutchLeft} style={downedWritheStyle} (incap={isIncapacitated}, maxBursts={downedFightBackMaxBursts})");
         }
 
         private void CacheChestBonesForBreathing(int[] parts)

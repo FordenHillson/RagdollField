@@ -186,10 +186,21 @@ namespace DeliriumRavenfield.UI
             GUI.Box(new Rect(12, 12, 660, 26), line);
 
             var aimed = FindAimedActor();
-            if (aimed != null && lod.TryGetHealthState(aimed, out var hs))
+            if (aimed != null)
             {
-                string info = $"{aimed.name} | {hs.GetCompactSummary()}\n{hs.GetDetailedZonesLine()}";
-                GUI.Box(new Rect(12, 42, 480, 58), info);
+                bool hasHs = lod.TryGetHealthState(aimed, out var hs);
+                bool hasCtrl = lod.TryGetController(aimed, out var ctrl);
+                string recentDiag = Patches.RavenfieldPatches.GetRecentDiagnosticForActor(aimed);
+                if (hasHs || hasCtrl || !string.IsNullOrEmpty(recentDiag) || aimed.fallenOver)
+                {
+                    string l1 = hasHs
+                        ? $"{aimed.name} | {hs.GetCompactSummary()} | Fallen={aimed.fallenOver}"
+                        : $"{aimed.name} | HP={aimed.health:F0}/{aimed.maxHealth:F0} Bal={aimed.balance:F0} Fallen={aimed.fallenOver}";
+                    string l2 = hasCtrl
+                        ? ctrl.GetDiagnosticSummary()
+                        : (!string.IsNullOrEmpty(recentDiag) ? $"LastEvt: {recentDiag}" : (hasHs ? hs.GetDetailedZonesLine() : ""));
+                    GUI.Box(new Rect(12, 42, 700, 52), $"{l1}\n{l2}");
+                }
             }
         }
 

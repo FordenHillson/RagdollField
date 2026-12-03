@@ -36,22 +36,24 @@ namespace DeliriumRavenfield.Core
             float effectiveForce = rawForce > 1f ? rawForce : (rawDmg * 3.2f + rawBal * 1.5f);
 
             // Dimensionless log compression: gracefully handles anything from 5 dmg to 100,000 dmg
-            double dmgScore = Math.Log(1.0 + rawDmg / 45.0);
-            double balScore = Math.Log(1.0 + rawBal / 60.0);
-            double forceScore = Math.Log(1.0 + effectiveForce / 180.0);
+            // Calibrated so standard Ravenfield ARs land around ~40-52 Ns (matching Playroom's 45 Ns rifle),
+            // pistols/SMGs around ~26-36 Ns, and shotguns/snipers around ~62-82 Ns.
+            double dmgScore = Math.Log(1.0 + rawDmg / 32.0);
+            double balScore = Math.Log(1.0 + rawBal / 45.0);
+            double forceScore = Math.Log(1.0 + effectiveForce / 140.0);
 
             double power = 0.45 * dmgScore + 0.25 * balScore + 0.30 * forceScore;
-            if (info.isPiercing) power += 0.15;
+            if (info.isPiercing) power += 0.18;
 
             // Smooth asymptotic saturation into [0, 1)
-            float t = (float)Math.Tanh(power * 0.62);
+            float t = (float)Math.Tanh(power * 0.72);
 
             float minImp = config.MinShotImpulse.Value;
             float maxImp = Mathf.Max(config.MaxShotImpulse.Value, minImp + 5f);
             float impulse = Mathf.Lerp(minImp, maxImp, t) * config.ShotForceScale.Value;
 
             // Hard safety ceiling even if user raises ShotForceScale
-            impulse = Mathf.Clamp(impulse, 8f, maxImp * 1.35f);
+            impulse = Mathf.Clamp(impulse, 12f, maxImp * 1.35f);
 
             // Choose NM shot reaction profile & bullet reaction speed scaled across full weapon power spectrum
             string set;
@@ -68,17 +70,35 @@ namespace DeliriumRavenfield.Core
 
             float taskForce = Mathf.Lerp(240f, 660f, t);
 
-            // Clean shot direction and clamp extreme upward spikes from modded force vectors
+            // Clean shot direction, reject inverted/corrupted vectors pointing back toward shooter, and clamp vertical spikes
             Vector3 dir = info.direction.sqrMagnitude > 1e-4f
                 ? info.direction.normalized
                 : (info.impactForce.sqrMagnitude > 1e-4f ? info.impactForce.normalized : fallbackDir);
             if (dir.sqrMagnitude < 1e-4f) dir = Vector3.forward;
             dir.Normalize();
 
-            // Prevent modded upward-biased vectors from launching ragdolls straight into orbit
-            if (dir.y > 0.40f)
+            bool isDirectProjectile = !info.isSplashDamage &&
+                (info.type == DamageInfo.DamageSourceType.Projectile ||
+                 info.type == DamageInfo.DamageSourceType.ProjectileShatter);
+            if (isDirectProjectile && info.sourceActor != null && fallbackDir.sqrMagnitude > 1e-4f)
             {
-                dir.y = Mathf.Lerp(0.40f, dir.y, 0.25f);
+                Vector3 fromShooter = fallbackDir.normalized;
+                // A direct bullet should travel away from the shooter; if DamageInfo.direction is inverted/corrupted, use shooter->hit
+                if (Vector3.Dot(dir, fromShooter) < -0.15f)
+                {
+                    dir = fromShooter;
+                }
+            }
+
+            // Prevent extreme upward/downward vectors from launching bots upward or slamming them into floor penetration bounce
+            if (dir.y > 0.18f)
+            {
+                dir.y = Mathf.Lerp(0.18f, dir.y, 0.18f);
+                dir.Normalize();
+            }
+            else if (dir.y < -0.40f)
+            {
+                dir.y = Mathf.Lerp(-0.40f, dir.y, 0.25f);
                 dir.Normalize();
             }
 
@@ -121,13 +141,13 @@ namespace DeliriumRavenfield.Core
         }
 
         /// <summary>
-        /// Normalizes arbitrary KnockOver/FallOver forces into safe impulses (15..85 N*s).
+        /// Normalizes arbitrary KnockOver/FallOver forces into heavy, grounded impulses (14..76 N*s).
         /// </summary>
         public static float NormalizeKnockOverImpulse(float rawForceMag, ModConfig config)
         {
-            double score = Math.Log(1.0 + Mathf.Max(rawForceMag, 0f) / 180.0);
-            float t = (float)Math.Tanh(score * 0.62);
-            return Mathf.Clamp(Mathf.Lerp(18f, config.MaxShotImpulse.Value * 1.1f, t), 12f, 95f);
+            double score = Math.Log(1.0 + Mathf.Max(rawForceMag, 0f) / 210.0);
+            float t = (float)Math.Tanh(score * 0.60);
+            return Mathf.Clamp(Mathf.Lerp(14f, config.MaxShotImpulse.Value * 0.95f, t), 12f, 76f);
         }
 
         public static void RecordTelemetry(NormalizedShot shot, float appliedTotal, float localPartImp, float torsoImp, int partIndex)

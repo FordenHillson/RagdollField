@@ -105,14 +105,27 @@ namespace DeliriumRavenfield.Core
             // Ignore the owner's own colliders (animated + ragdoll hitboxes)
             IgnoreHierarchy(owner.transform);
 
-            // Ignore the player's colliders / CharacterController so walking over dying/dead bodies never snags
-            var player = ActorManager.instance != null ? ActorManager.instance.player : null;
-            if (player != null && player != owner)
+            // Ignore ALL other actors (player + AI bots) so kinematic ragdoll proxies never trip walking bots
+            // or trigger Actor.UpdateMovement -> FallOver when bots walk past/over a ragdoll!
+            var am = ActorManager.instance;
+            if (am != null)
             {
-                IgnoreHierarchy(player.transform);
-                var fps = player.controller as FpsActorController;
-                if (fps != null)
-                    IgnoreHierarchy(fps.transform);
+                if (am.player != null && am.player != owner)
+                {
+                    IgnoreHierarchy(am.player.transform);
+                    var fps = am.player.controller as FpsActorController;
+                    if (fps != null)
+                        IgnoreHierarchy(fps.transform);
+                }
+                if (am.actors != null)
+                {
+                    for (int ai = 0; ai < am.actors.Count; ai++)
+                    {
+                        var other = am.actors[ai];
+                        if (other != null && other != owner)
+                            IgnoreHierarchy(other.transform);
+                    }
+                }
             }
         }
 

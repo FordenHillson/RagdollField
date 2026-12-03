@@ -293,11 +293,12 @@ namespace DeliriumRavenfield.Core
             if (scale <= 0f) scale = 1f;
             ApplyVisualSurfaceRadii(build, scale);
 
-            // 8. Background adaptive balance tuning cached per skin + preset
+            // 8. Background adaptive balance tuning cached per skin + preset (at the EXACT live body weight!)
+            float targetWeight = nm_build_get_weight(build);
             string tuneKey = $"{skinKey}|{preset}|{sizeMode}";
             if (config.AdaptiveTuning.Value)
             {
-                ApplyOrScheduleTune(tuneKey, baseBuild, fitJoints, sizeMode, preset, build);
+                ApplyOrScheduleTune(tuneKey, baseBuild, fitJoints, sizeMode, preset, targetWeight, build);
             }
 
             float finalWeight = nm_build_get_weight(build);
@@ -366,10 +367,11 @@ namespace DeliriumRavenfield.Core
             if (vparts.Count > 32)
             {
                 float skinKg = nm_build_weigh_skin(build, fitJoints, verts.ToArray(), vparts.ToArray(), vparts.Count);
-                if (skinKg < 70f || skinKg > 110f)
+                if (skinKg < 70f || skinKg > 86f)
                 {
-                    // Guard against lightweight (60kg) or blocky skins diverging from Playroom Homer's ~77.7kg balance mass
-                    nm_build_set_weight(build, Mathf.Clamp(fittedWeight * 1.25f, 74f, 92f));
+                    // Guard against lightweight (60kg) or blocky low-poly skins (e.g. 101kg Soldier) diverging
+                    // from Playroom Homer's ~77.7kg balance mass and buckling under their own weight
+                    nm_build_set_weight(build, Mathf.Clamp(fittedWeight * 1.25f, 74f, 84f));
                 }
             }
             else if (fittedWeight < 70f)
@@ -378,7 +380,7 @@ namespace DeliriumRavenfield.Core
             }
         }
 
-        private void ApplyOrScheduleTune(string tuneKey, IntPtr baseBuild, float[] fitJoints, int sizeMode, string preset, IntPtr build)
+        private void ApplyOrScheduleTune(string tuneKey, IntPtr baseBuild, float[] fitJoints, int sizeMode, string preset, float targetWeightKg, IntPtr build)
         {
             lock (tuneLock)
             {
@@ -405,6 +407,10 @@ namespace DeliriumRavenfield.Core
                             nm_build_destroy(temp);
                             temp = r;
                         }
+                    }
+                    if (targetWeightKg > 10f)
+                    {
+                        nm_build_set_weight(temp, targetWeightKg);
                     }
                     float tempScale = nm_build_get_scale(temp);
                     if (tempScale <= 0f) tempScale = 1f;

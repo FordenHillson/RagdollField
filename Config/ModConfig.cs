@@ -136,22 +136,22 @@ namespace DeliriumRavenfield.Config
             ShotForceScale = cfg.Bind("Reactions", "ShotForceScale", 1.0f,
                 new ConfigDescription("Multiplier for normalized bullet impact impulses into Delirium.",
                     new AcceptableValueRange<float>(0.2f, 3.0f)));
-            AliveShotPushScale = cfg.Bind("Reactions", "AliveShotPushScale", 0.78f,
+            AliveShotPushScale = cfg.Bind("Reactions", "AliveShotPushScale", 0.88f,
                 new ConfigDescription("Impulse scale for non-lethal shots on standing bots so they visibly stagger backwards and clutch wounds before going down.",
                     new AcceptableValueRange<float>(0.15f, 1.5f)));
-            MinShotImpulse = cfg.Bind("Reactions", "MinShotImpulse", 16f,
+            MinShotImpulse = cfg.Bind("Reactions", "MinShotImpulse", 20f,
                 new ConfigDescription("Minimum normalized impulse (N*s) for light SMG/pistol hits.",
                     new AcceptableValueRange<float>(5f, 40f)));
-            MaxShotImpulse = cfg.Bind("Reactions", "MaxShotImpulse", 72f,
+            MaxShotImpulse = cfg.Bind("Reactions", "MaxShotImpulse", 76f,
                 new ConfigDescription("Soft-cap normalized single-shot impulse (N*s) so extreme modded guns knock back naturally without twitching.",
                     new AcceptableValueRange<float>(30f, 140f)));
-            MaxBurstImpulse = cfg.Bind("Reactions", "MaxBurstImpulse", 260f,
-                new ConfigDescription("Maximum combined impulse (N*s) within a short burst window (high enough for realistic Playroom rapid-fire bursts while capping extreme modded guns).",
+            MaxBurstImpulse = cfg.Bind("Reactions", "MaxBurstImpulse", 380f,
+                new ConfigDescription("Maximum combined impulse (N*s) within a short burst window (high enough for realistic rapid-fire bursts while capping extreme modded guns).",
                     new AcceptableValueRange<float>(60f, 500f)));
-            MaxLimbDeltaV = cfg.Bind("Reactions", "MaxLimbDeltaV", 8.5f,
+            MaxLimbDeltaV = cfg.Bind("Reactions", "MaxLimbDeltaV", 6.8f,
                 new ConfigDescription("Max instantaneous velocity jump (m/s) applied to a light limb/head; excess impulse transfers naturally into torso/pelvis.",
                     new AcceptableValueRange<float>(3.0f, 16.0f)));
-            MaxExplosionSpeed = cfg.Bind("Reactions", "MaxExplosionSpeed", 16f,
+            MaxExplosionSpeed = cfg.Bind("Reactions", "MaxExplosionSpeed", 13.5f,
                 new ConfigDescription("Soft-cap throw speed (m/s) for explosions so modded blast weapons stay natural.",
                     new AcceptableValueRange<float>(8f, 28f)));
             MeleeForceScale = cfg.Bind("Reactions", "MeleeForceScale", 1.0f,
@@ -189,13 +189,13 @@ namespace DeliriumRavenfield.Config
                 "Emit pulsing blood drops and spurts from the wound bone during dying stagger and early collapse.");
             EnableBlindFire = cfg.Bind("Reactions", "EnableBlindFire", true,
                 "Shot bots have a chance to accidentally discharge their firearm in wild erratic directions while startled, staggering, or falling.");
-            BlindFireChance = cfg.Bind("Reactions", "BlindFireChance", 0.45f,
-                new ConfigDescription("Probability (0-1) that a shot bot carrying a loaded gun accidentally pulls the trigger while staggering or collapsing.",
+            BlindFireChance = cfg.Bind("Reactions", "BlindFireChance", 0.18f,
+                new ConfigDescription("Probability (0-1) that a shot bot carrying a loaded gun accidentally pulls the trigger wildly into the air while startled.",
                     new AcceptableValueRange<float>(0f, 1f)));
-            BlindFireMinShots = cfg.Bind("Reactions", "BlindFireMinShots", 2,
+            BlindFireMinShots = cfg.Bind("Reactions", "BlindFireMinShots", 1,
                 new ConfigDescription("Minimum number of wild startled shots fired before stopping and falling.",
                     new AcceptableValueRange<int>(1, 6)));
-            BlindFireMaxShots = cfg.Bind("Reactions", "BlindFireMaxShots", 4,
+            BlindFireMaxShots = cfg.Bind("Reactions", "BlindFireMaxShots", 2,
                 new ConfigDescription("Maximum number of wild startled shots fired before stopping and falling.",
                     new AcceptableValueRange<int>(1, 8)));
             BlindFireMaxSeconds = cfg.Bind("Reactions", "BlindFireMaxSeconds", 0.75f,
@@ -216,16 +216,16 @@ namespace DeliriumRavenfield.Config
                     new AcceptableValueRange<float>(0.2f, 2.5f)));
             EnableDeathAgony = cfg.Bind("Reactions", "EnableDeathAgony", true,
                 "Non-headshot fatal hits trigger subtle dying movement (writhing, curling, weak reaching) before going fully limp.");
-            DeathAgonyChance = cfg.Bind("Reactions", "DeathAgonyChance", 0.75f,
+            DeathAgonyChance = cfg.Bind("Reactions", "DeathAgonyChance", 0.55f,
                 new ConfigDescription("Probability (0-1) that a non-headshot, non-explosion death triggers final-breath movement.",
                     new AcceptableValueRange<float>(0f, 1f)));
-            DeathAgonyMinSeconds = cfg.Bind("Reactions", "DeathAgonyMinSeconds", 2.2f,
+            DeathAgonyMinSeconds = cfg.Bind("Reactions", "DeathAgonyMinSeconds", 1.6f,
                 new ConfigDescription("Minimum duration (s) of dying movement before expiring.",
                     new AcceptableValueRange<float>(0.5f, 6f)));
-            DeathAgonyMaxSeconds = cfg.Bind("Reactions", "DeathAgonyMaxSeconds", 4.2f,
+            DeathAgonyMaxSeconds = cfg.Bind("Reactions", "DeathAgonyMaxSeconds", 3.0f,
                 new ConfigDescription("Maximum duration (s) of dying movement before expiring.",
                     new AcceptableValueRange<float>(1f, 10f)));
-            DeathAgonyIntensity = cfg.Bind("Reactions", "DeathAgonyIntensity", 1.0f,
+            DeathAgonyIntensity = cfg.Bind("Reactions", "DeathAgonyIntensity", 0.80f,
                 new ConfigDescription("Strength/amplitude multiplier for dying agony movement (0.3 = very subtle, 1.5 = dramatic).",
                     new AcceptableValueRange<float>(0.3f, 1.5f)));
             Overrides = cfg.Bind("Reactions", "Overrides", "",
@@ -353,13 +353,13 @@ namespace DeliriumRavenfield.Config
 
             MuscleStrength.Value = 1.0f;
             ShotForceScale.Value = 1.0f;
-            AliveShotPushScale.Value = 0.78f;
-            MinShotImpulse.Value = 16f;
-            MaxShotImpulse.Value = 72f;
-            MaxBurstImpulse.Value = 92f;
-            MaxLimbDeltaV.Value = 5.5f;
+            AliveShotPushScale.Value = 0.88f;
+            MinShotImpulse.Value = 20f;
+            MaxShotImpulse.Value = 76f;
+            MaxBurstImpulse.Value = 380f;
+            MaxLimbDeltaV.Value = 6.8f;
             ExplosionForceScale.Value = 1.0f;
-            MaxExplosionSpeed.Value = 16f;
+            MaxExplosionSpeed.Value = 13.5f;
             MeleeForceScale.Value = 1.0f;
             EnableExtraReactions.Value = false;
             EnableEnvironmentReactions.Value = true;
@@ -370,9 +370,9 @@ namespace DeliriumRavenfield.Config
             DyingStaggerMaxFollowUpHits.Value = 2;
             EnableDyingBleed.Value = true;
             EnableBlindFire.Value = true;
-            BlindFireChance.Value = 0.45f;
-            BlindFireMinShots.Value = 2;
-            BlindFireMaxShots.Value = 4;
+            BlindFireChance.Value = 0.18f;
+            BlindFireMinShots.Value = 1;
+            BlindFireMaxShots.Value = 2;
             BlindFireMaxSeconds.Value = 0.75f;
             BlindFireWildSpreadDegrees.Value = 38f;
             EnableDownedFightBack.Value = true;
@@ -382,16 +382,16 @@ namespace DeliriumRavenfield.Config
             EnableEnginePhysicsColliders.Value = true;
             EnableCorpseShootAndWake.Value = true;
             EnableDeathAgony.Value = true;
-            DeathAgonyChance.Value = 0.75f;
-            DeathAgonyMinSeconds.Value = 2.2f;
-            DeathAgonyMaxSeconds.Value = 4.2f;
-            DeathAgonyIntensity.Value = 1.0f;
+            DeathAgonyChance.Value = 0.55f;
+            DeathAgonyMinSeconds.Value = 1.6f;
+            DeathAgonyMaxSeconds.Value = 3.0f;
+            DeathAgonyIntensity.Value = 0.80f;
 
             StaggerRecoverSeconds.Value = 1.1f;
             LyingStillBeforeGetUp.Value = 0.8f;
             MaxFallenBeforeGetUp.Value = 3.0f;
             EntryBlendSeconds.Value = 0.16f;
-            EnablePureDeliriumGetUp.Value = true;
+            EnablePureDeliriumGetUp.Value = false;
 
             EnableLocationalHealth.Value = true;
             LegHpRatio.Value = 0.45f;

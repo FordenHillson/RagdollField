@@ -12,7 +12,129 @@ namespace DeliriumRavenfield.Patches
     public static class RavenfieldPatches
     {
         private static readonly Dictionary<Actor, float> nearMissCooldown = new Dictionary<Actor, float>();
+        private static readonly Dictionary<Actor, float> recentGetUpUntil = new Dictionary<Actor, float>();
+        private static readonly Dictionary<Actor, float> postRecoveryFireBlockUntil = new Dictionary<Actor, float>();
+        private static readonly Dictionary<Actor, Vector3> pendingSafeStandPos = new Dictionary<Actor, Vector3>();
+        private static readonly Dictionary<Actor, string> lastDiagByActor = new Dictionary<Actor, string>();
+        private static readonly Dictionary<Actor, float> lastDiagTimeByActor = new Dictionary<Actor, float>();
+        private static readonly System.Reflection.FieldInfo CoyoteTimeField =
+            AccessTools.Field(typeof(Actor), "coyoteTime");
+        private static readonly System.Reflection.FieldInfo IsFallingAsRagdollField =
+            AccessTools.Field(typeof(Actor), "isFallingAsRagdoll");
+        private static readonly System.Reflection.FieldInfo RagdollExceedsFallingSpeedField =
+            AccessTools.Field(typeof(Actor), "ragdollExceedsFallingSpeed");
+        private static readonly System.Reflection.FieldInfo FallStartHeightField =
+            AccessTools.Field(typeof(Actor), "fallStartHeight");
+        private static readonly System.Reflection.MethodInfo ResetParachuteCountdownMethod =
+            AccessTools.Method(typeof(Actor), "ResetParachuteCountdown");
+        private static readonly System.Reflection.MethodInfo ResetCachedVelocityMethod =
+            AccessTools.Method(typeof(Actor), "ResetCachedVelocity");
         [ThreadStatic] private static Actor damageInProgressActor;
+
+        public static string GetRecentDiagnosticForActor(Actor actor)
+        {
+            if (actor == null) return null;
+            if (lastDiagByActor.TryGetValue(actor, out string msg) &&
+                lastDiagTimeByActor.TryGetValue(actor, out float ts) &&
+                Time.time - ts <= 15f)
+            {
+                return $"{msg} ({Time.time - ts:F1}s ago)";
+            }
+            return null;
+        }
+
+        private static void RecordActorDiag(Actor actor, string msg)
+        {
+            if (actor == null) return;
+            lastDiagByActor[actor] = msg;
+            lastDiagTimeByActor[actor] = Time.time;
+        }
+
+        private static string ProbeGroundBelowForDiag(Vector3 pos, Transform ignoreOwner)
+        {
+            var hits = Physics.RaycastAll(pos + Vector3.up * 1.5f, Vector3.down, 5.5f, ~0, QueryTriggerInteraction.Ignore);
+            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+            var sb = new System.Text.StringBuilder();
+            int shown = 0;
+            for (int i = 0; i < hits.Length && shown < 3; i++)
+            {
+                var h = hits[i];
+                if (h.collider == null) continue;
+                if (ignoreOwner != null && h.transform.IsChildOf(ignoreOwner)) continue;
+                if (h.collider.GetComponentInParent<Actor>() != null) continue;
+                int layer = h.collider.gameObject.layer;
+                bool inMask = (DeliriumRuntime.RavenfieldGroundMask & (1 << layer)) != 0;
+                string lname = LayerMask.LayerToName(layer);
+                if (string.IsNullOrEmpty(lname)) lname = $"L{layer}";
+                if (shown > 0) sb.Append("; ");
+                sb.Append($"{h.collider.name}[L{layer}:{lname},inMask={inMask},y={h.point.y:F2},dy={h.point.y - pos.y:F2},ny={h.normal.y:F2}]");
+                shown++;
+            }
+            return shown == 0 ? "NONE_HIT_IN_5.5M" : sb.ToString();
+        }
+
+        public static void RecordRecentGetUpAndRefreshCoyote(Actor actor)
+        {
+            if (actor == null) return;
+            recentGetUpUntil[actor] = Time.time + 2.5f;
+            RefreshActorCoyoteTime(actor);
+        }
+
+        public static void RecordPostRecoveryFireBlock(Actor actor, float seconds)
+        {
+            if (actor == null || seconds <= 0f) return;
+            float until = Time.time + seconds;
+            if (!postRecoveryFireBlockUntil.TryGetValue(actor, out float prev) || until > prev)
+                postRecoveryFireBlockUntil[actor] = until;
+        }
+
+        public static bool IsPostRecoveryFireBlocked(Actor actor)
+        {
+            return actor != null && postRecoveryFireBlockUntil.TryGetValue(actor, out float until) && Time.time < until;
+        }
+
+        public static void KeepParachuteCountdownReset(Actor actor)
+        {
+            if (actor == null || ResetParachuteCountdownMethod == null) return;
+            try { ResetParachuteCountdownMethod.Invoke(actor, null); } catch { }
+        }
+
+        public static void ResetActorFallAndParachuteState(Actor actor, float floorY)
+        {
+            if (actor == null) return;
+            try
+            {
+                if (IsFallingAsRagdollField != null) IsFallingAsRagdollField.SetValue(actor, false);
+                if (RagdollExceedsFallingSpeedField != null) RagdollExceedsFallingSpeedField.SetValue(actor, false);
+                if (FallStartHeightField != null) FallStartHeightField.SetValue(actor, floorY);
+                if (actor.balance < actor.maxBalance)
+                    actor.balance = actor.maxBalance;
+                ResetCachedVelocityMethod?.Invoke(actor, null);
+                ResetParachuteCountdownMethod?.Invoke(actor, null);
+            }
+            catch { }
+            RecordRecentGetUpAndRefreshCoyote(actor);
+        }
+
+        public static bool IsRecentlyGotUp(Actor actor)
+        {
+            return actor != null && recentGetUpUntil.TryGetValue(actor, out float until) && Time.time < until;
+        }
+
+        private static void RefreshActorCoyoteTime(Actor actor)
+        {
+            if (actor == null || CoyoteTimeField == null) return;
+            try
+            {
+                object boxed = CoyoteTimeField.GetValue(actor);
+                if (boxed is TimedAction ta)
+                {
+                    ta.Start();
+                    CoyoteTimeField.SetValue(actor, ta);
+                }
+            }
+            catch { }
+        }
 
         // 1. Actor.Damage -> locational health override + live stagger, melee/kick, explosion, vehicle ram, fall, or fatal reaction
         [HarmonyPatch(typeof(Actor), nameof(Actor.Damage))]
@@ -268,14 +390,82 @@ namespace DeliriumRavenfield.Patches
         [HarmonyPatch(typeof(Actor), nameof(Actor.FallOver))]
         private static class Patch_Actor_FallOver
         {
+            private static bool Prefix(Actor __instance)
+            {
+                if (__instance == null || __instance == damageInProgressActor || __instance.dead) return true;
+                if (Plugin.LodManager == null || Plugin.Runtime == null || Plugin.ConfigInstance == null || !Plugin.ConfigInstance.Enabled.Value) return true;
+                if (ActorManager.instance != null && __instance == ActorManager.instance.player) return true;
+
+                // Prevent false Actor.UpdateMovement FallOver() right after getting up or on flat seams/props/bridges
+                // when a real solid walkable floor is STRICTLY DIRECTLY beneath the bot's feet (ZERO sideways radial
+                // pull — if there is air directly beneath curPos, the bot is over a ledge/drop and MUST fall!).
+                Vector3 vel = __instance.Velocity();
+                Vector3 curPos = __instance.transform.position;
+                string caller = GetExternalCallerName();
+                bool deliriumActive = Plugin.LodManager.TryGetController(__instance, out var existingCtrl) && existingCtrl.IsSimulating;
+                bool isWounded = Plugin.LodManager.TryGetHealthState(__instance, out var hs) && hs.IsWounded;
+                bool recentlyGotUp = IsRecentlyGotUp(__instance);
+
+                if (!deliriumActive && (!isWounded || recentlyGotUp) && __instance.balance > 10f && vel.y > -2.5f && caller == "Actor.UpdateMovement")
+                {
+                    float directFloorY;
+                    bool hasDirectFloor = false;
+                    if (Plugin.Runtime.TrySampleDirectRavenfieldGround(curPos, __instance.transform, out float exactY) &&
+                        Mathf.Abs(exactY - curPos.y) <= 0.75f)
+                    {
+                        directFloorY = exactY;
+                        hasDirectFloor = true;
+                    }
+                    else if (Plugin.Runtime.TrySampleExactFloorBelow(curPos + Vector3.up * 0.35f, __instance.transform, 1.05f, out float propFloorY) &&
+                             Mathf.Abs(propFloorY - curPos.y) <= 0.85f)
+                    {
+                        directFloorY = propFloorY;
+                        hasDirectFloor = true;
+                    }
+                    else
+                    {
+                        directFloorY = curPos.y;
+                    }
+
+                    if (hasDirectFloor)
+                    {
+                        Vector3 safePos = new Vector3(curPos.x, directFloorY, curPos.z);
+                        __instance.SetPositionAndRotation(safePos, __instance.transform.rotation);
+                        // Re-apply in Patch_Actor_UpdateMovement.Postfix because Actor.UpdateMovement writes
+                        // `this.movementPosition = V_5` at IL_2002 right after calling FallOver()!
+                        pendingSafeStandPos[__instance] = safePos;
+                        RefreshActorCoyoteTime(__instance);
+                        if (Plugin.ConfigInstance.DebugLog.Value)
+                            Plugin.Log?.LogInfo($"[Delirium] Prevented false Actor.UpdateMovement FallOver on {__instance.name} (recentGetUp={recentlyGotUp}, vel={vel:F2}) -> kept on floor Y={directFloorY:F2}");
+                        return false;
+                    }
+                }
+
+                RecordActorDiag(__instance, $"FallOver({caller})");
+                if (Plugin.ConfigInstance.DebugLog.Value)
+                {
+                    string groundInfo = ProbeGroundBelowForDiag(curPos, __instance.transform);
+                    Plugin.Log?.LogInfo($"[Delirium] Actor.FallOver on {__instance.name} (hp={__instance.health:F0}/{__instance.maxHealth:F0}, bal={__instance.balance:F0}, vel={vel:F2}, caller={caller}) | ground=[{groundInfo}]");
+                }
+                return true;
+            }
+
             private static void Postfix(Actor __instance)
             {
                 if (__instance == null || __instance == damageInProgressActor || Plugin.LodManager == null || !Plugin.ConfigInstance.Enabled.Value) return;
                 if (__instance.dead) return;
-                if (Plugin.LodManager.TryGetController(__instance, out var existing) && existing.IsSimulating) return;
+                if (Plugin.LodManager.TryGetController(__instance, out var existing) && existing.IsSimulating)
+                {
+                    if (existing.Phase == RagdollPhase.WoundedStanding)
+                    {
+                        existing.OnVanillaFallOverDuringWoundedStanding();
+                    }
+                    return;
+                }
 
+                string caller = GetExternalCallerName();
                 var ctrl = Plugin.LodManager.TryAcquireForFallOrDeath(__instance);
-                ctrl?.ApplyFallOver(Vector3.zero);
+                ctrl?.ApplyFallOver(Vector3.zero, caller);
             }
         }
 
@@ -285,9 +475,32 @@ namespace DeliriumRavenfield.Patches
             private static void Postfix(Actor __instance, Vector3 force)
             {
                 if (__instance == null || __instance == damageInProgressActor || Plugin.LodManager == null || !Plugin.ConfigInstance.Enabled.Value) return;
+                string caller = GetExternalCallerName();
+                RecordActorDiag(__instance, $"KnockOver(F={force.magnitude:F0},{caller})");
+                if (Plugin.ConfigInstance.DebugLog.Value)
+                    Plugin.Log?.LogInfo($"[Delirium] Actor.KnockOver on {__instance.name} (F={force.magnitude:F1}, hp={__instance.health:F0}/{__instance.maxHealth:F0}, caller={caller})");
                 var ctrl = Plugin.LodManager.TryAcquireForFallOrDeath(__instance);
-                ctrl?.ApplyFallOver(force);
+                ctrl?.ApplyFallOver(force, caller);
             }
+        }
+
+        private static string GetExternalCallerName()
+        {
+            try
+            {
+                var st = new System.Diagnostics.StackTrace(2, false);
+                for (int i = 0; i < st.FrameCount && i < 8; i++)
+                {
+                    var m = st.GetFrame(i)?.GetMethod();
+                    if (m == null) continue;
+                    string dt = m.DeclaringType != null ? m.DeclaringType.Name : "";
+                    if (dt.Contains("Patch_Actor_") || m.Name.Contains("DMD<") || m.Name == "FallOver" || m.Name == "KnockOver")
+                        continue;
+                    return string.IsNullOrEmpty(dt) ? m.Name : $"{dt}.{m.Name}";
+                }
+            }
+            catch { }
+            return "unknown";
         }
 
         // 3. Actor.Die -> handle silent/scripted kills that bypassed Actor.Damage
@@ -316,6 +529,96 @@ namespace DeliriumRavenfield.Patches
             }
         }
 
+        // 4a. Prevent fallen/downed AI bots from randomly popping parachutes on the ground because
+        // UpdateRagdollStates (which normally calls ResetParachuteCountdown) is suppressed while Delirium owns them!
+        [HarmonyPatch(typeof(Actor), "CanDeployParachute")]
+        private static class Patch_Actor_CanDeployParachute
+        {
+            private static bool Prefix(Actor __instance, ref bool __result)
+            {
+                if (__instance == null || __instance.dead || Plugin.LodManager == null || Plugin.ConfigInstance == null) return true;
+                if (!Plugin.ConfigInstance.Enabled.Value) return true;
+                if (ActorManager.instance != null && __instance == ActorManager.instance.player) return true;
+
+                if (Plugin.LodManager.TryGetController(__instance, out var ctrl) &&
+                    (ctrl.IsSimulating || ctrl.Phase == RagdollPhase.BlendingToStand))
+                {
+                    if (!ctrl.IsHighAltitudeFreefallForParachute())
+                    {
+                        KeepParachuteCountdownReset(__instance);
+                        __result = false;
+                        return false;
+                    }
+                }
+
+                if (IsRecentlyGotUp(__instance))
+                {
+                    KeepParachuteCountdownReset(__instance);
+                    __result = false;
+                    return false;
+                }
+
+                return true;
+            }
+        }
+
+        // 4a2. Fix ActiveRaggy.SyncAnimatorPosition's unmasked Physics.Raycast(hipPos, Vector3.down, 2f) which hits
+        // the bot's own standing hitbox/ragdoll colliders and lifts the getting-up model ~0.8m off the ground!
+        [HarmonyPatch]
+        private static class Patch_ActiveRaggy_SyncAnimatorPosition
+        {
+            private static System.Reflection.FieldInfo thisField;
+            private static System.Reflection.FieldInfo interpSourcePosField;
+
+            private static System.Reflection.MethodBase TargetMethod()
+            {
+                var nested = typeof(ActiveRaggy).GetNestedTypes(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                for (int i = 0; i < nested.Length; i++)
+                {
+                    if (nested[i].Name.IndexOf("SyncAnimatorPosition", StringComparison.Ordinal) >= 0)
+                    {
+                        thisField = AccessTools.Field(nested[i], "<>4__this");
+                        interpSourcePosField = AccessTools.Field(typeof(ActiveRaggy), "interpolateSourcePosition");
+                        return AccessTools.Method(nested[i], "MoveNext");
+                    }
+                }
+                return null;
+            }
+
+            private static void Postfix(object __instance, bool __result)
+            {
+                if (__result || __instance == null || thisField == null) return;
+                if (Plugin.Runtime == null || !Plugin.Runtime.IsReady || Plugin.ConfigInstance == null || !Plugin.ConfigInstance.Enabled.Value) return;
+
+                var raggy = thisField.GetValue(__instance) as ActiveRaggy;
+                if (raggy == null) return;
+                var actor = raggy.GetComponentInParent<Actor>();
+                if (actor == null || actor.dead || actor.IsSeated() || actor.IsOnLadder() || actor.immersedInWater) return;
+                if (ActorManager.instance != null && actor == ActorManager.instance.player) return;
+
+                Vector3 hipPos = actor.transform.position + Vector3.up * 0.4f;
+                try
+                {
+                    Transform ragHips = raggy.HumanBoneTransformRagdoll(HumanBodyBones.Hips);
+                    if (ragHips != null && interpSourcePosField?.GetValue(raggy) is Dictionary<Transform, Vector3> dict &&
+                        dict.TryGetValue(ragHips, out Vector3 srcHip))
+                    {
+                        hipPos = srcHip;
+                    }
+                }
+                catch { }
+
+                if (Plugin.Runtime.TrySampleExactFloorBelow(hipPos + Vector3.up * 0.25f, actor.transform, 2.5f, out float floorY))
+                {
+                    Vector3 cur = raggy.transform.position;
+                    if (Mathf.Abs(cur.y - floorY) > 0.03f && Mathf.Abs(cur.y - floorY) < 2.2f)
+                    {
+                        raggy.transform.position = new Vector3(cur.x, floorY, cur.z);
+                    }
+                }
+            }
+        }
+
         // 4b. Keep getting-up AI bots planted flush on the real floor (ActiveRaggy.SyncAnimatorPosition casts an unmasked
         // ray that hits the bot's own standing hitboxes/ragdoll colliders, lifting the model ~0.8-1.0m off the ground!)
         private static void SnapActorToGroundAfterGetUp(Actor actor)
@@ -334,19 +637,30 @@ namespace DeliriumRavenfield.Patches
             }
 
             Vector3 pos = actor.transform.position;
-            float groundY = Plugin.Runtime.SampleGroundHeight(pos + Vector3.up * 0.5f, actor.transform, pos.y);
-            float diff = pos.y - groundY;
-            if (Mathf.Abs(diff) > 0.05f && Mathf.Abs(diff) < 4.0f)
+            Vector3 safePos;
+            bool hasSafe = Plugin.Runtime.FindSafeStandPosition(pos, actor.transform, out safePos);
+            if (!hasSafe && Plugin.Runtime.TrySampleExactFloorBelow(pos + Vector3.up * 0.35f, actor.transform, 1.40f, out float propFloorY))
             {
-                Transform ragObjTf = actor.ragdoll != null && actor.ragdoll.ragdollObject != null ? actor.ragdoll.ragdollObject.transform : null;
-                Transform origParent = ragObjTf != null ? ragObjTf.parent : null;
-                bool preserveRag = ragObjTf != null && ragObjTf.gameObject.activeSelf;
-                if (preserveRag) ragObjTf.SetParent(null, true);
-
-                actor.SetPositionAndRotation(new Vector3(pos.x, groundY, pos.z), actor.transform.rotation);
-
-                if (preserveRag) ragObjTf.SetParent(origParent, true);
+                safePos = new Vector3(pos.x, propFloorY, pos.z);
+                hasSafe = true;
             }
+            if (hasSafe)
+            {
+                Vector3 delta = safePos - pos;
+                float horizSqr = delta.x * delta.x + delta.z * delta.z;
+                if (delta.sqrMagnitude > 0.04f * 0.04f && Mathf.Abs(delta.y) <= 1.25f && horizSqr <= 1.30f * 1.30f)
+                {
+                    Transform ragObjTf = actor.ragdoll != null && actor.ragdoll.ragdollObject != null ? actor.ragdoll.ragdollObject.transform : null;
+                    Transform origParent = ragObjTf != null ? ragObjTf.parent : null;
+                    bool preserveRag = ragObjTf != null && ragObjTf.gameObject.activeSelf;
+                    if (preserveRag) ragObjTf.SetParent(null, true);
+
+                    actor.SetPositionAndRotation(safePos, actor.transform.rotation);
+
+                    if (preserveRag) ragObjTf.SetParent(origParent, true);
+                }
+            }
+            ResetActorFallAndParachuteState(actor, hasSafe ? safePos.y : pos.y);
         }
 
         [HarmonyPatch(typeof(Actor), "UpdateGetup")]
@@ -366,6 +680,9 @@ namespace DeliriumRavenfield.Patches
             {
                 if (!Plugin.ConfigInstance.Enabled.Value) return;
                 SnapActorToGroundAfterGetUp(__instance);
+                // Give getting-up AI bots a visible beat to shoulder and aim their rifle before firing
+                if (ActorManager.instance == null || __instance != ActorManager.instance.player)
+                    RecordPostRecoveryFireBlock(__instance, 0.55f);
             }
         }
 
@@ -378,16 +695,30 @@ namespace DeliriumRavenfield.Patches
                 if (__instance == null || Plugin.LodManager == null) return true;
                 return !Plugin.LodManager.IsSuppressingMovement(__instance);
             }
+
+            private static void Postfix(Actor __instance)
+            {
+                if (__instance == null) return;
+                if (pendingSafeStandPos.TryGetValue(__instance, out Vector3 safePos))
+                {
+                    pendingSafeStandPos.Remove(__instance);
+                    if (!__instance.dead && !__instance.fallenOver)
+                    {
+                        __instance.SetPositionAndRotation(safePos, __instance.transform.rotation);
+                        RefreshActorCoyoteTime(__instance);
+                    }
+                }
+            }
         }
 
-        // Suppress vanilla AI firing while Delirium owns the ragdoll (WoundedCombatController fires controlled one-handed bursts)
+        // Suppress vanilla AI firing while Delirium owns the ragdoll or right after getting up (prevents instant post-fall shots before aiming)
         [HarmonyPatch(typeof(Actor), "CanFireWeapon")]
         private static class Patch_Actor_CanFireWeapon
         {
             private static bool Prefix(Actor __instance, ref bool __result)
             {
                 if (__instance == null || Plugin.LodManager == null) return true;
-                if (Plugin.LodManager.IsSuppressingWeaponFire(__instance))
+                if (Plugin.LodManager.IsSuppressingWeaponFire(__instance) || IsPostRecoveryFireBlocked(__instance))
                 {
                     __result = false;
                     return false;
@@ -655,12 +986,15 @@ namespace DeliriumRavenfield.Patches
                     Vector3 closest = start + dir * proj;
                     if ((targetPos - closest).sqrMagnitude <= radiusSqr)
                     {
+                        // Only flinch bots ALREADY simulating in Delirium — never rip an unshot animated bot
+                        // out of Ravenfield's animation controller into a full-body ragdoll on a missed bullet!
+                        if (!Plugin.LodManager.TryGetController(actor, out var existingCtrl) || !existingCtrl.IsSimulating)
+                            continue;
                         // Ignore bullets passing on the far side of a wall or cover
                         if (Physics.Linecast(closest, targetPos, worldMask, QueryTriggerInteraction.Ignore))
                             continue;
                         nearMissCooldown[actor] = now + 2.5f;
-                        var ctrl = Plugin.LodManager.TryAcquireForLiveReaction(actor);
-                        ctrl?.ApplyNearMiss(start, dir);
+                        existingCtrl.ApplyNearMiss(start, dir);
                     }
                 }
             }

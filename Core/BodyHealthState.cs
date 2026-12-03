@@ -104,6 +104,16 @@ namespace DeliriumRavenfield.Core
         public Vector3 PrimaryTorsoWoundLocalPos { get; private set; }
         public Vector3 PrimaryTorsoWoundLocalNormal { get; private set; } = Vector3.forward;
 
+        // Per-bot randomized wounded posture profile:
+        // WoundedPostureStyle: 0=DefiantFightBack, 1=ShockedLeanBack, 2=UprightSideGuard, 3=StaggeredForwardClutch, 4=GritBrace
+        public int WoundedPostureStyle { get; private set; }
+        public float WoundedHunchBias { get; private set; }
+        public float WoundedSideBias { get; private set; }
+        public float WoundedLocalSide { get; private set; }
+        public float SurrenderPostureBias { get; private set; }
+        private bool postureProfileRolled;
+        private static int lastGlobalPostureStyle = -1;
+
         public WoundedCondition Condition { get; private set; } = WoundedCondition.Healthy;
 
         private readonly List<ActiveWound> activeWounds = new List<ActiveWound>(4);
@@ -185,8 +195,123 @@ namespace DeliriumRavenfield.Core
             PrimaryTorsoWoundPart = 8;
             PrimaryTorsoWoundLocalPos = Vector3.zero;
             PrimaryTorsoWoundLocalNormal = Vector3.forward;
+            WoundedPostureStyle = 0;
+            WoundedHunchBias = 0f;
+            WoundedSideBias = 0f;
+            WoundedLocalSide = 0f;
+            SurrenderPostureBias = UnityEngine.Random.Range(-0.75f, 0.30f);
+            postureProfileRolled = false;
             activeWounds.Clear();
             Condition = WoundedCondition.Healthy;
+        }
+
+        private void RollPostureProfileForHit(BodyZone zone, int part, Vector3 hitPoint, Vector3 hitNormal)
+        {
+            bool shotFromFront = true;
+            float sideSign = UnityEngine.Random.value < 0.5f ? 1f : -1f;
+            if (Actor != null)
+            {
+                Vector3 fwd = Vector3.ProjectOnPlane(Actor.transform.forward, Vector3.up);
+                Vector3 right = Vector3.ProjectOnPlane(Actor.transform.right, Vector3.up);
+                if (fwd.sqrMagnitude > 1e-4f && hitNormal.sqrMagnitude > 1e-4f)
+                    shotFromFront = Vector3.Dot(hitNormal, fwd.normalized) >= -0.15f;
+                if (right.sqrMagnitude > 1e-4f && hitPoint != Vector3.zero)
+                {
+                    float lat = Vector3.Dot(hitPoint - Actor.CenterPosition(), right.normalized);
+                    // +1 = anatomical left, -1 = anatomical right
+                    if (Mathf.Abs(lat) > 0.03f)
+                        sideSign = lat < 0f ? 1f : -1f;
+                }
+            }
+
+            int style = RollStyleForZone(zone, part, shotFromFront);
+            if (style == lastGlobalPostureStyle)
+                style = RollStyleForZone(zone, part, shotFromFront);
+            lastGlobalPostureStyle = style;
+
+            float newHunch;
+            float newSide = sideSign * UnityEngine.Random.Range(0.40f, 0.90f);
+            float newLocalSide = sideSign * UnityEngine.Random.Range(0.25f, 0.85f);
+
+            if (zone == BodyZone.ChestLeft)
+            {
+                newSide = Mathf.Abs(newSide);
+                newLocalSide = UnityEngine.Random.Range(0.35f, 0.85f);
+            }
+            else if (zone == BodyZone.LeftArm || zone == BodyZone.LeftLeg)
+            {
+                newSide = Mathf.Abs(newSide);
+            }
+            else if (zone == BodyZone.RightArm || zone == BodyZone.RightLeg)
+            {
+                newSide = -Mathf.Abs(newSide);
+            }
+
+            switch (style)
+            {
+                case 0: // DefiantFightBack (upright braced)
+                    newHunch = UnityEngine.Random.Range(-0.45f, -0.05f);
+                    break;
+                case 1: // ShockedLeanBack (clear chest arch back)
+                    newHunch = UnityEngine.Random.Range(-0.90f, -0.45f);
+                    break;
+                case 2: // UprightSideGuard (upright lateral tilt)
+                    newHunch = UnityEngine.Random.Range(-0.20f, 0.15f);
+                    break;
+                case 3: // StaggeredForwardClutch (heavy gut hunch)
+                    newHunch = UnityEngine.Random.Range(0.35f, 0.72f);
+                    break;
+                default: // 4: GritBrace (tense athletic brace)
+                    newHunch = UnityEngine.Random.Range(-0.10f, 0.25f);
+                    break;
+            }
+
+            if (!postureProfileRolled || zone == BodyZone.ChestLeft || zone == BodyZone.ChestOther || zone == BodyZone.Stomach)
+            {
+                postureProfileRolled = true;
+                WoundedPostureStyle = style;
+                WoundedHunchBias = newHunch;
+                WoundedSideBias = newSide;
+                WoundedLocalSide = newLocalSide;
+            }
+            else
+            {
+                WoundedHunchBias = Mathf.Lerp(WoundedHunchBias, newHunch, 0.40f);
+                WoundedSideBias = Mathf.Lerp(WoundedSideBias, newSide, 0.50f);
+            }
+        }
+
+        private static int RollStyleForZone(BodyZone zone, int part, bool shotFromFront)
+        {
+            float r = UnityEngine.Random.value;
+            if (zone == BodyZone.ChestLeft || zone == BodyZone.ChestOther || part >= 9)
+            {
+                if (shotFromFront)
+                {
+                    if (r < 0.36f) return 0; // DefiantFightBack
+                    if (r < 0.66f) return 1; // ShockedLeanBack
+                    if (r < 0.85f) return 2; // UprightSideGuard
+                    if (r < 0.95f) return 4; // GritBrace
+                    return 3;                // Rare forward clutch
+                }
+                if (r < 0.35f) return 0;
+                if (r < 0.65f) return 2;
+                if (r < 0.85f) return 4;
+                return 3;
+            }
+            if (zone == BodyZone.Stomach)
+            {
+                if (r < 0.32f) return 0; // DefiantFightBack (grit teeth & fight back!)
+                if (r < 0.54f) return 2; // UprightSideGuard
+                if (r < 0.78f) return 3; // StaggeredForwardClutch (gut fold)
+                if (r < 0.90f) return 4; // GritBrace
+                return 1;                // ShockedLeanBack gasp
+            }
+            // Limbs: never default to hunching forward!
+            if (r < 0.38f) return 0;
+            if (r < 0.66f) return 2;
+            if (r < 0.84f) return 4;
+            return 1;
         }
 
         public static int EstimatePartWithoutDelirium(Actor actor, Vector3 hitPoint, bool isCritical)
@@ -468,6 +593,7 @@ namespace DeliriumRavenfield.Core
             }
 
             RecalculateBleedRate();
+            RollPostureProfileForHit(zone, part, hitPoint, hitNormal);
 
             // Follow-up finish mechanic: 2-3 additional shots while already bleeding out kills immediately!
             if (wasAlreadyBleeding && !lethal)

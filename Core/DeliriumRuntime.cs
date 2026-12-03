@@ -1047,6 +1047,144 @@ namespace DeliriumRavenfield.Core
         /// and ignores steep/vertical wall surfaces (normal.y &lt; 0.55) so a ragdoll pressed against a wall
         /// or ledge is never misclassified as lying on the floor and frozen mid-air.
         /// </summary>
+        /// <summary>
+        /// Ravenfield's Actor.PROJECT_TO_GROUND_MASK (2232321 = layers 0, 12, 17, 21) used by Actor.UpdateMovement
+        /// to decide whether a standing AI bot is grounded or must immediately call Actor.FallOver().
+        /// </summary>
+        public const int RavenfieldGroundMask = 2232321;
+
+        /// <summary>
+        /// Finds a valid standing position near <paramref name="nearPos"/> on a Ravenfield PROJECT_TO_GROUND_MASK
+        /// floor directly beneath <paramref name="nearPos"/>. Radial sideways nudging is ONLY used to escape low
+        /// overhead obstacles (such as tables) at the same floor elevation — NEVER to pull an airborne / ledge-drop
+        /// actor back up onto an edge!
+        /// </summary>
+        public bool FindSafeStandPosition(Vector3 nearPos, Transform ignoreOwner, out Vector3 standPos)
+        {
+            // Strict direct check beneath nearPos: if there is no Ravenfield floor within 1.50m below,
+            // the actor is over a drop/ledge — never magnetically pull it sideways back onto the edge!
+            if (!TrySampleRavenfieldGround(nearPos, ignoreOwner, out float exactY) || (nearPos.y - exactY) > 1.50f)
+            {
+                standPos = new Vector3(nearPos.x, SampleFloorHeightBelow(nearPos, ignoreOwner, nearPos.y), nearPos.z);
+                return false;
+            }
+
+            Vector3 exactStand = new Vector3(nearPos.x, exactY, nearPos.z);
+            if (HasStandingClearance(exactStand, ignoreOwner))
+            {
+                standPos = exactStand;
+                return true;
+            }
+
+            // Floor exists directly beneath nearPos, only headroom is blocked (e.g. under a table):
+            // nudge sideways onto the SAME floor elevation (within 0.45m vertically) with clear headroom.
+            float[] radii = { 0.40f, 0.85f, 1.25f };
+            for (int ri = 0; ri < radii.Length; ri++)
+            {
+                float rad = radii[ri];
+                for (int ai = 0; ai < 8; ai++)
+                {
+                    float ang = ai * (Mathf.PI * 0.25f);
+                    Vector3 cand = new Vector3(nearPos.x + Mathf.Cos(ang) * rad, exactY + 0.25f, nearPos.z + Mathf.Sin(ang) * rad);
+                    if (TrySampleRavenfieldGround(cand, ignoreOwner, out float candY) &&
+                        Mathf.Abs(candY - exactY) <= 0.45f &&
+                        HasStandingClearance(new Vector3(cand.x, candY, cand.z), ignoreOwner))
+                    {
+                        standPos = new Vector3(cand.x, candY, cand.z);
+                        return true;
+                    }
+                }
+            }
+
+            standPos = exactStand;
+            return true;
+        }
+
+        /// <summary>
+        /// Samples a solid walkable Ravenfield PROJECT_TO_GROUND_MASK floor strictly directly beneath <paramref name="pos"/>
+        /// with zero horizontal offset.
+        /// </summary>
+        public bool TrySampleDirectRavenfieldGround(Vector3 pos, Transform ignoreOwner, out float groundY)
+        {
+            return TrySampleRavenfieldGround(pos, ignoreOwner, out groundY);
+        }
+
+        /// <summary>
+        /// Strict downward floor check directly beneath <paramref name="fromPos"/> within <paramref name="maxDrop"/> metres.
+        /// Ignores steep/vertical surfaces (normal.y &lt; 0.55) and surfaces above fromPos so ledge lips and walls never
+        /// spoof ground support for a falling ragdoll.
+        /// </summary>
+        public bool TrySampleExactFloorBelow(Vector3 fromPos, Transform ignoreOwner, float maxDrop, out float floorY)
+        {
+            int mask = ~ignoredStaticLayersMask;
+            float castUp = 0.22f;
+            Vector3 origin = fromPos + Vector3.up * castUp;
+            float castLen = Mathf.Max(maxDrop, 0.10f) + castUp;
+            var hits = Physics.RaycastAll(origin, Vector3.down, castLen, mask, QueryTriggerInteraction.Ignore);
+            float bestDist = float.MaxValue;
+            floorY = fromPos.y;
+            bool found = false;
+            for (int i = 0; i < hits.Length; i++)
+            {
+                var h = hits[i];
+                if (h.collider == null || h.collider.isTrigger) continue;
+                if (ignoreOwner != null && h.transform.IsChildOf(ignoreOwner)) continue;
+                if (h.collider.attachedRigidbody != null && !h.collider.attachedRigidbody.isKinematic) continue;
+                if (h.collider.GetComponentInParent<Actor>() != null || h.collider.GetComponentInParent<Vehicle>() != null) continue;
+                if (h.normal.y < 0.55f) continue;
+                if (h.point.y > fromPos.y + 0.18f) continue;
+                if (h.distance < bestDist)
+                {
+                    bestDist = h.distance;
+                    floorY = h.point.y;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        private bool TrySampleRavenfieldGround(Vector3 pos, Transform ignoreOwner, out float groundY)
+        {
+            // Cast from +0.55m above pos (below typical 0.75m table tops!) using Ravenfield's exact ground mask
+            Vector3 origin = pos + Vector3.up * 0.55f;
+            var hits = Physics.RaycastAll(origin, Vector3.down, 4.5f, RavenfieldGroundMask, QueryTriggerInteraction.Ignore);
+            float bestDist = float.MaxValue;
+            groundY = pos.y;
+            bool found = false;
+            for (int i = 0; i < hits.Length; i++)
+            {
+                var h = hits[i];
+                if (h.collider == null || h.collider.isTrigger) continue;
+                if (ignoreOwner != null && h.transform.IsChildOf(ignoreOwner)) continue;
+                if (h.collider.attachedRigidbody != null && !h.collider.attachedRigidbody.isKinematic) continue;
+                if (h.collider.GetComponentInParent<Actor>() != null || h.collider.GetComponentInParent<Vehicle>() != null) continue;
+                if (h.normal.y < 0.50f) continue;
+                if (h.point.y > pos.y + 0.45f) continue;
+                if (h.distance < bestDist)
+                {
+                    bestDist = h.distance;
+                    groundY = h.point.y;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        private bool HasStandingClearance(Vector3 footPos, Transform ignoreOwner)
+        {
+            // Check there isn't a low table top or wall blocking standing height (0.45m..1.55m above feet)
+            var hits = Physics.RaycastAll(footPos + Vector3.up * 0.35f, Vector3.up, 1.25f, RavenfieldGroundMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < hits.Length; i++)
+            {
+                var h = hits[i];
+                if (h.collider == null || h.collider.isTrigger) continue;
+                if (ignoreOwner != null && h.transform.IsChildOf(ignoreOwner)) continue;
+                if (h.collider.GetComponentInParent<Actor>() != null) continue;
+                return false;
+            }
+            return true;
+        }
+
         public float SampleFloorHeightBelow(Vector3 fromPos, Transform ignoreOwner, float fallbackY)
         {
             int mask = ~ignoredStaticLayersMask;
