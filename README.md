@@ -53,6 +53,11 @@ Run from the repository root:
 ```
 Pass `-RebuildNative` to also recompile `delirium_physics.dll` from the sibling `delirium-physics-no-game` repository.
 
+## Documentation (Obsidian Knowledge Base)
+
+Comprehensive engineering documentation, math notes, Rust engine internals, and bug-fix lessons learned are organized as an Obsidian vault in [`docs/`](docs/):
+- Open `docs/` directly in **Obsidian** (*Open folder as vault*) and start at [`docs/00 - สารบัญหลัก (MOC).md`](docs/00%20-%20%E0%B8%AA%E0%B8%B2%E0%B8%A3%E0%B8%9A%E0%B8%B1%E0%B8%8D%E0%B8%AB%E0%B8%A5%E0%B8%B1%E0%B8%81%20(MOC).md).
+
 ## License
 
 Built on top of **Delirium Physics** ([delirium-physics-no-game](https://github.com/ronokopl/delirium-physics-no-game)), licensed under **GPL-3.0-only**. This repository is distributed under the **GNU General Public License v3.0 (GPL-3.0-only)** — see [LICENSE](LICENSE).
