@@ -57,9 +57,9 @@ namespace DeliriumRavenfield.Core
 
             // Choose NM shot reaction profile & bullet reaction speed scaled across full weapon power spectrum
             string set;
-            if (t < 0.25f && !info.isCriticalHit)
+            if (t < 0.30f && !info.isCriticalHit)
                 set = "SMG_WEAPON";
-            else if (t < 0.42f && !info.isCriticalHit)
+            else if (t < 0.46f && !info.isCriticalHit)
                 set = "PISTOL_WEAPON";
             else if (t < 0.68f)
                 set = "POWERFUL_WEAPON";

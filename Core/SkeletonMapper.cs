@@ -190,73 +190,66 @@ namespace DeliriumRavenfield.Core
                 return null;
             }
 
-            // Fix anatomical pelvis & spine spacing when a skeleton (such as Ravenfield's default Soldier)
-            // places its root hips bone below the thigh hip-socket line or places Spine0 right on top of Buttocks!
-            // Note: restFrames keeps the true bone transforms so nm_rig_create records the exact offset automatically.
+            // Align Pelvis [0], Spine0..Spine3 [7..10], Neck [11], Head [12], and Clavicles/Shoulders [13,14,17,18]
+            // to Homer's canonical anatomical S-curve along the skeleton's own NM forward axis so Build::fit_capped
+            // produces ~0-deg pelvis/spine frame distortion (meanJErr 4.1 -> 2.9 deg, zero idle self-collision 0x48!).
+            // Note: restFrames keeps the true bone transforms so nm_rig_create records the exact visual offset automatically.
             float midHipX = 0.5f * (fitJoints[1 * 3 + 0] + fitJoints[4 * 3 + 0]);
             float midHipY = 0.5f * (fitJoints[1 * 3 + 1] + fitJoints[4 * 3 + 1]);
             float midHipZ = 0.5f * (fitJoints[1 * 3 + 2] + fitJoints[4 * 3 + 2]);
-            bool pelvisAdjusted = false;
-            if (fitJoints[2] < midHipZ - 0.04f)
-            {
-                fitJoints[0] = midHipX;
-                fitJoints[1] = midHipY;
-                fitJoints[2] = midHipZ + 0.01f;
-                pelvisAdjusted = true;
-            }
+            fitJoints[0] = midHipX;
+            fitJoints[1] = midHipY;
+            fitJoints[2] = midHipZ;
 
-            // Ensure Spine0..Spine3 [7..10] never collapse onto Buttocks [0] AND match Homer's balanced torso proportions
-            // (prevents bloated Spine0/Spine1 capsules colliding with hands and shrunken Spine3 chest!).
-            float dxS0 = fitJoints[7 * 3 + 0] - fitJoints[0];
-            float dyS0 = fitJoints[7 * 3 + 1] - fitJoints[1];
-            float dzS0 = fitJoints[7 * 3 + 2] - fitJoints[2];
-            float spine0Dist = Mathf.Sqrt(dxS0 * dxS0 + dyS0 * dyS0 + dzS0 * dzS0);
-            if (pelvisAdjusted || spine0Dist < 0.07f)
+            // Right-handed Z-up NM forward: Cross(leftHip - rightHip, +Z) = (lY, -lX, 0)
+            float leftX = fitJoints[1 * 3 + 0] - fitJoints[4 * 3 + 0];
+            float leftY = fitJoints[1 * 3 + 1] - fitJoints[4 * 3 + 1];
+            float leftLen = Mathf.Sqrt(leftX * leftX + leftY * leftY);
+            float fwdX = leftLen > 1e-4f ? (leftY / leftLen) : 0f;
+            float fwdY = leftLen > 1e-4f ? (-leftX / leftLen) : -1f;
+
+            float torsoSpan = Mathf.Max(fitJoints[11 * 3 + 2] - midHipZ, 0.42f);
+            // Homer canonical (part, zFrac, fwdFrac) relative to midHip
+            var spineCurve = new (int part, float zf, float ff)[]
             {
-                // Calibrated from Playroom Pistol 16-case benchmark: matches Homer's Spine0..Spine3 capsule lengths
-                float[] spineFracs = { 0.14f, 0.30f, 0.48f, 0.68f };
-                float nx = fitJoints[11 * 3 + 0], ny = fitJoints[11 * 3 + 1], nz = fitJoints[11 * 3 + 2];
-                for (int s = 0; s < 4; s++)
+                (7,  0.128f, -0.052f), // Spine0
+                (8,  0.250f, -0.044f), // Spine1
+                (9,  0.383f, -0.017f), // Spine2
+                (10, 0.584f,  0.033f), // Spine3
+                (11, 1.000f,  0.173f), // Neck
+            };
+            for (int s = 0; s < spineCurve.Length; s++)
+            {
+                int idx = spineCurve[s].part * 3;
+                fitJoints[idx + 0] = midHipX + fwdX * (spineCurve[s].ff * torsoSpan);
+                fitJoints[idx + 1] = midHipY + fwdY * (spineCurve[s].ff * torsoSpan);
+                fitJoints[idx + 2] = midHipZ + spineCurve[s].zf * torsoSpan;
+            }
+            float neckZ = fitJoints[11 * 3 + 2];
+            float headDz = Mathf.Max(fitJoints[12 * 3 + 2] - neckZ, 0.088f);
+            fitJoints[12 * 3 + 0] = midHipX + fwdX * (0.217f * torsoSpan);
+            fitJoints[12 * 3 + 1] = midHipY + fwdY * (0.217f * torsoSpan);
+            fitJoints[12 * 3 + 2] = neckZ + headDz;
+
+            // Align clavicles & hanging arms to Homer's shoulder plane (+0.110 * torsoSpan forward along nmFwd)
+            // so forearms clear the thighs/buttocks cleanly at idle while keeping 38% clavicle span for reachForWound!
+            float s3x = fitJoints[10 * 3 + 0], s3y = fitJoints[10 * 3 + 1];
+            float targetShFwd = 0.110f * torsoSpan;
+            float targetClavFwd = 0.114f * torsoSpan;
+            foreach (var (clavIdx, armIdx, elbowIdx, handIdx) in new[] { (13, 14, 15, 16), (17, 18, 19, 20) })
+            {
+                float curShFwd = (fitJoints[armIdx * 3 + 0] - midHipX) * fwdX + (fitJoints[armIdx * 3 + 1] - midHipY) * fwdY;
+                float dFwd = targetShFwd - curShFwd;
+                foreach (int limbPart in new[] { armIdx, elbowIdx, handIdx })
                 {
-                    int idx = (7 + s) * 3;
-                    float f = spineFracs[s];
-                    fitJoints[idx + 0] = fitJoints[0] + (nx - fitJoints[0]) * f;
-                    fitJoints[idx + 1] = fitJoints[1] + (ny - fitJoints[1]) * f;
-                    fitJoints[idx + 2] = fitJoints[2] + (nz - fitJoints[2]) * f;
+                    fitJoints[limbPart * 3 + 0] += fwdX * dFwd;
+                    fitJoints[limbPart * 3 + 1] += fwdY * dFwd;
                 }
-            }
-
-            // Calibrate Neck [11] -> Head [12] vertical alignment: eliminates backward neck tilt in Soldier bind-pose
-            // that caused neck_upper / neck_lower to be the #1/#2 highest joint error (+18 deg) vs Playroom Homer!
-            {
-                float s3x = fitJoints[10 * 3 + 0], s3y = fitJoints[10 * 3 + 1], s3z = fitJoints[10 * 3 + 2];
-                float neckZ = fitJoints[11 * 3 + 2];
-                float headZ = fitJoints[12 * 3 + 2];
-                float neckToHeadZ = Mathf.Max(headZ - neckZ, 0.075f);
-                fitJoints[11 * 3 + 0] = s3x;
-                fitJoints[11 * 3 + 1] = s3y;
-                fitJoints[12 * 3 + 0] = s3x;
-                fitJoints[12 * 3 + 1] = s3y;
-                fitJoints[12 * 3 + 2] = neckZ + neckToHeadZ;
-            }
-
-            // Calibrate Clavicle [13]/[17] spacing when a skeleton places clavicles too close to shoulders (< 0.05m),
-            // matching Homer's 0.06m clavicle span so shoulder/wrist effectors don't over-strain during reachForWound!
-            {
-                float s3x = fitJoints[10 * 3 + 0], s3y = fitJoints[10 * 3 + 1];
-                foreach (var (clavIdx, armIdx) in new[] { (13, 14), (17, 18) })
-                {
-                    float dx = fitJoints[armIdx * 3 + 0] - fitJoints[clavIdx * 3 + 0];
-                    float dy = fitJoints[armIdx * 3 + 1] - fitJoints[clavIdx * 3 + 1];
-                    float dz = fitJoints[armIdx * 3 + 2] - fitJoints[clavIdx * 3 + 2];
-                    float clavLen = Mathf.Sqrt(dx * dx + dy * dy + dz * dz);
-                    if (clavLen < 0.055f)
-                    {
-                        // Place clavicle at 38% from Spine3 centerline toward UpperArm socket
-                        fitJoints[clavIdx * 3 + 0] = Mathf.Lerp(s3x, fitJoints[armIdx * 3 + 0], 0.38f);
-                        fitJoints[clavIdx * 3 + 1] = Mathf.Lerp(s3y, fitJoints[armIdx * 3 + 1], 0.38f);
-                    }
-                }
+                float latClav = (fitJoints[armIdx * 3 + 0] - s3x) * (-fwdY) + (fitJoints[armIdx * 3 + 1] - s3y) * fwdX;
+                float latX = -fwdY * (latClav * 0.38f);
+                float latY = fwdX * (latClav * 0.38f);
+                fitJoints[clavIdx * 3 + 0] = midHipX + fwdX * targetClavFwd + latX;
+                fitJoints[clavIdx * 3 + 1] = midHipY + fwdY * targetClavFwd + latY;
             }
 
             // 5. Fit Delirium body build to skeleton proportions
@@ -749,16 +742,17 @@ namespace DeliriumRavenfield.Core
             // Raise the head capsule out of the jaw into the helmet/skull center and widen it to match low-poly helmets
             nm_build_set_head(build, 0.055f * scale, 1.38f);
 
-            // Enforce balanced capsule radii (metres at scale=1) calibrated from 21-part Playroom Homer diff:
-            // thick enough to rest cleanly on floors without oversized arms/hands colliding into Spine0/Spine1 during reachForWound!
+            // Enforce balanced capsule radii (metres at scale=1) calibrated from headless idle contact-mask diagnostics:
+            // thick enough to rest cleanly on floors without idle self-collision (Thigh<->Buttocks<->Forearms)
+            // or oversized forearms bouncing off Spine0/Spine1 during reachForWound!
             var minRadii = new (int part, float minRad)[]
             {
-                (1, 0.088f), (4, 0.088f),   // Thigh L/R (Homer: 0.086)
-                (9, 0.116f), (10, 0.124f),  // Spine2, Spine3 (Homer: 0.110 / 0.122)
-                (11, 0.068f),               // Neck (Homer: 0.066)
-                (14, 0.058f), (18, 0.058f), // Upper Arm L/R (Homer: 0.045)
-                (15, 0.050f), (19, 0.050f), // Lower Arm L/R (Homer: 0.043)
-                (16, 0.036f), (20, 0.036f), // Hand L/R (Homer: 0.020; prevents self-collision while still resting on floor)
+                (1, 0.080f), (4, 0.080f),   // Thigh L/R (narrower than 0.088 prevents idle thigh-buttocks/arm rub)
+                (9, 0.114f), (10, 0.122f),  // Spine2, Spine3 (Homer: 0.110 / 0.122)
+                (11, 0.066f),               // Neck (Homer: 0.066)
+                (14, 0.048f), (18, 0.048f), // Upper Arm L/R (Homer: 0.045)
+                (15, 0.044f), (19, 0.044f), // Lower Arm L/R (Homer: 0.043; prevents idle thigh/hip self-collision)
+                (16, 0.028f), (20, 0.028f), // Hand L/R (Homer: 0.020; rests cleanly on floor with zero self-collision)
             };
             var curRad = new float[1];
             for (int i = 0; i < minRadii.Length; i++)

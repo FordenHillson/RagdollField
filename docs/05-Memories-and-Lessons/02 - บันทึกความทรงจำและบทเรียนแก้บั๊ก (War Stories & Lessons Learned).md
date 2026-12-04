@@ -14,7 +14,7 @@ tags:
   - engineering-principles
 created: 2026-12-04
 updated: 2026-12-04
-version: 1.3.0
+version: 1.4.0
 ---
 
 # 🧠 บันทึกความทรงจำและบทเรียนแก้บั๊ก (War Stories & Lessons Learned)
@@ -147,6 +147,35 @@ version: 1.3.0
 - **วิธีแก้ & บทเรียน:**
   - ตั้ง `nm_set_headshot_kills(0)` ทันทีตอนเริ่มต้น เพื่อให้ **เกม (Ravenfield) เป็น Single Source of Truth เรื่องความเป็นความตายเพียงหนึ่งเดียว**
   - **หลักคิด:** *"ห้ามมี 2 ระบบตัดสินสถานะสำคัญ (เช่น ตาย/ไม่ตาย) แยกกันโดยไม่ซิงค์ — กำหนด Single Source of Truth ให้ชัดตั้งแต่ต้น"*
+
+---
+
+### 13. `oppose_gravity = 1.0` ไม่มีผลเมื่อ Keyframe ช่วงล่าง — ทำ 5 สไตล์บาดเจ็บพับตัว +60° (v1.4.0)
+- **อาการ:** ในการจำลอง Headless (`ragdollfield_sim.rs`) พบว่า `WoundedClutch` ท่ายืนทั้ง 5 สไตล์ (แม้แต่ `ShockedLeanBack`) พับตัวไปข้างหน้า `+46°..+63°` จนหัวตกมาที่ `0.95m`
+- **ต้นตอ:** `nmdbm::oppose_gravity` เช็กว่าเท้าสัมผัสพื้นหรือไม่ (`doll.touch[foot]`) ถ้าไม่มี Contact จะตั้ง `g = Vec3::ZERO` ทันที และเมื่อ `nm_agent_keyframe("lb", 1)` พินขาไว้ เท้าจะไม่เกิด Contact ทำให้แรงโน้มถ่วงดึงลำตัว 30 kg พับลงเต็มๆ
+- **วิธีแก้ & บทเรียน:** เพิ่ม `SPINE()` stiffness (`12.2–14.4`) + แรงต้านแรงโน้มถ่วงบนอกโดยตรงเมื่อ Keyframe ช่วงล่าง
+  - **หลักคิด:** *"อย่าเชื่อแค่ชื่อ Flag (`oppose_gravity = 1.0`) — ตรวจสอบเงื่อนไขภายในเอนจินและวัดมุมข้อต่อจริงใน Simulation เสมอ"*
+
+---
+
+### 14. กำแพงล่องหน 0.4 เมตรจาก `balancerCollisionsReaction` ตัด `DyingStagger` ล้มใน 0.7s (v1.4.0)
+- **อาการ:** บอทที่โดนยิงเข้า `DyingStagger` กลางทุ่งโล่งล้มภายใน `0.70–0.80s` ทุกครั้ง แทนที่จะเซ `1.5–2.2s`
+- **ต้นตอ:** `extras_fall.rs` กำหนดว่าถ้าส่ง `balancerCollisionsReaction` โดย `objectBehindVictimPos == 0` ให้จำลอง "กำแพงสูงระดับเอวห่าง 0.4m ด้านหลัง" แล้วลดแรงขา 85% หลัง 0.6–0.75s!
+- **วิธีแก้ & บทเรียน:** ยิง `Physics.Raycast` ตรวจหากำแพงจริงด้านหลังในระยะ `2.2m` ก่อนส่ง `balancerCollisionsReaction` พร้อมพิกัดและ Normal จริง
+
+---
+
+### 15. `leanInDirection start=false` ถูกละเลยใน `msg.rs` (v1.4.0)
+- **อาการ:** หลังครบเวลาเอนเซ `0.32–0.56s` โค้ด C# ส่ง `"leanInDirection start=false"` แต่บอทยังคงเอนถอยหลังต่อไปไม่หยุด
+- **ต้นตอ:** `crates/delirium/src/msg.rs` ไม่ได้เช็ก `start == Some(false)` สำหรับ `leanInDirection` / `leanToPosition` / `leanTowardsObject` จึงส่ง `lean_amount` เดิมซ้ำด้วยระยะเวลา `f32::INFINITY`!
+- **วิธีแก้ & บทเรียน:** เพิ่ม `Agent::clear_lean()` ใน `nm.rs` และผูก `start == Some(false)` ใน `msg.rs`
+
+---
+
+### 16. โครงกระดูกสันหลังแนวตรงทำ `Build::fit` บิดสะโพก +22° และเกิด Self-Collision 7 ชิ้น (v1.4.0)
+- **อาการ:** `RF_v13` ยืน Idle เอนหลัง `-11.5°`, `spine_0` ชนลิมิต `-14.3°`, และมี Contact 7 ชิ้น (`0x8805b`) เทียบกับ Homer ที่มีแค่เท้า 2 ข้าง (`0x48`)
+- **ต้นตอ:** `homer-own.json` มีแนวสันหลังเป็นรูป S-Curve (`Spine0` เยื้องหลัง `-3cm`, `Neck` เยื้องหน้า `+9.9cm`) เมื่อเราส่งแนวสันหลังตรงดิ่งให้ `Build::fit` ตัว Solver จึงหมุนเชิงกรานและอกชดเชยจนเกิดออฟเซ็ตถาวร
+- **วิธีแก้ & บทเรียน:** ปรับ `fitJoints` ใน `SkeletonMapper.cs` ให้เรียงตาม S-Curve กายวิภาคของ Homer ขณะคง `restFrames` จริงของสกินไว้ → Idle Contact เหลือ `0x48` (0 Self-Collision!) และ `meanJErr` ลดจาก `4.1°` เหลือ `2.9°`!
 
 ---
 

@@ -12,7 +12,7 @@ tags:
   - index
 created: 2026-12-04
 updated: 2026-12-04
-version: 1.3.0
+version: 1.4.0
 ---
 
 # 🧠 RagdollField & Delirium Physics — สารบัญหลัก (MOC)
@@ -134,7 +134,7 @@ flowchart TB
 
 | หัวข้อ | ค่าสำคัญ |
 |---|---|
-| **Plugin GUID / Version** | `com.fordg.deliriumravenfield` / `v1.3.0` |
+| **Plugin GUID / Version** | `com.fordg.deliriumravenfield` / `v1.4.0` |
 | **Runtime Target** | Unity 2020.3 Mono x64, `.NET Framework 4.7.1`, BepInEx 5 + Harmony |
 | **Native Engine** | `delirium_physics.dll` (Rust `x86_64-pc-windows-gnu`, `target-cpu=x86-64-v3`) |
 | **Physics Rate** | Fixed `60 Hz` (`1/60 s`), Multi-threaded Rayon via `nm_world_step_agents` |

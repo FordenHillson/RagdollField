@@ -12,7 +12,7 @@ tags:
   - ragdollfield
 created: 2026-12-04
 updated: 2026-12-04
-version: 1.3.0
+version: 1.4.0
 ---
 
 # 📅 ไทม์ไลน์พัฒนาการ (Evolution v1.0 – v1.3)
@@ -34,8 +34,9 @@ flowchart LR
     V121["v1.2.1\n28 Nov 2026\nแก้ศพแข็งกลางอากาศ\n& Mod Gore Swap"]
     V122["v1.2.2\n28 Nov 2026\nถอด HomerVisualBody\n& แก้บอทไม่โดนยิงล้มเอง"]
     V13["v1.3.0\n3 Dec 2026\n5 Posture Styles, ฮึดสู้,\nVisible Downed Aim, Anti-Fling"]
+    V14["v1.4.0\n4 Dec 2026\nHeadless Sim Verification,\nS-Curve Rig, 7/7 Downed Aim,\nDyingStagger & Surrender Fixes"]
 
-    V10 --> V11 --> V12 --> V121 --> V122 --> V13
+    V10 --> V11 --> V12 --> V121 --> V122 --> V13 --> V14
 ```
 
 ---
@@ -118,6 +119,17 @@ flowchart LR
   - `EnginePhysicsProxy` ข้าม Collision กับ AI บอททุกตัว (เลิกสะดุด Proxy ล้มเอง!)
   - Near-Miss ห้ามดึงบอทที่ยังไม่ Simulate เข้า Ragdoll
   - แก้ลุกแล้วลอย (`SyncAnimatorPosition` Patch), แก้กางร่มชูชีพบนพื้น (`CanDeployParachute` Patch), แก้False Fall หลังลุก (`FallOver.Prefix` + `FindSafeStandPosition`), และแก้ `TryWeighSkin` เพดาน `86 kg` + ส่ง `targetWeightKg` เข้า Background Tune ให้ตรงกันเป๊ะ!
+
+---
+
+## 7. `v1.4.0` — Simulation-Driven Physics Calibration & Wounded Polish (4 Dec 2026)
+> *สร้างชุดจำลอง Headless 31 สถานการณ์ (`ragdollfield_sim.rs`) จับและแก้ 7 บั๊กฟิสิกส์เชิงลึกด้วยตัวเลขจริง*
+
+- **Homer Anatomical S-Curve Rig Calibration (`SkeletonMapper.cs`):** จัดแนว `Pelvis / Spine0..Spine3 / Neck / Head / Clavicle / UpperArm` ตามเส้นโค้ง S-Curve กายวิภาคของ Homer ลด Idle Self-Collision จาก 7 ชิ้น (`0x8805b`) เหลือ `0` ชิ้น (`0x48` — เฉพาะฝ่าเท้า 2 ข้างเหมือน Homer เป๊ะ!), ลด `meanJErr` จาก `4.1°` เหลือ `2.9°`, และลด Idle Drift ลง `3.6×` (`0.080m → 0.022m`)
+- **แก้ `WoundedClutch` Standing ทั้ง 5 สไตล์ไม่ให้พับตัว +60°:** ค้นพบว่า `nmdbm::oppose_gravity` ปิดตัวเองเป็น 0 เมื่อ Keyframe ช่วงล่าง (`"lb"`) จึงเพิ่มกำลังมอเตอร์สันหลัง (`12.2–14.4`) + แรงต้านโน้มถ่วงอกโดยตรง ทำให้ทั้ง 5 สไตล์แยกบุคลิกชัดเจน (`-15.4°` ถึง `+26.1°`, `headZ = 1.56–1.74m`)
+- **แก้ `DyingStagger` ล้มใน 0.7s กลางทุ่งโล่ง:** ยิง Raycast ตรวจกำแพงจริงก่อนส่ง `balancerCollisionsReaction` (กันการสร้างกำแพงล่องหน 0.4m) ทำให้ `DyingStagger` ยืนเซได้ `1.82–2.20s` และพิงกำแพงจริง
+- **แก้ `leanInDirection start=false` (`msg.rs`/`nm.rs`) และแยก Tier `SMG_WEAPON` (`t < 0.30`):** หยุดเอนถอยหลังได้อย่างถูกต้องและแยกความต่างปืนเบา-หนักชัดเจนขึ้น
+- **100% Downed Aiming (`7/7`), Faster `WoundedCrawl` (2.7×–3.4×), และ Smooth `Surrender` Kneel:** เพิ่ม Hip-Pivot Torque ตอนนอนหันหลังให้ศัตรู, แรงยกแขนขวาใน `WoundedCrawl` โหมดยิง, Roll Hysteresis + Belly Stabilizer, และปรับแรงพยุง `Surrender` / `WoundedHop` + `DeathAgony` Wave 1/2 ให้แผ่วดับอย่างเป็นธรรมชาติ
 
 ---
 

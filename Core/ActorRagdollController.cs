@@ -842,15 +842,15 @@ namespace DeliriumRavenfield.Core
             float hpRatio = Mathf.Clamp01(Actor.health / Mathf.Max(Actor.maxHealth, 1f));
             bool isStandingAlive = Phase != RagdollPhase.ActiveFallen && !Actor.fallenOver && Actor.balance > 0f && nm_agent_has_fallen(Agent) == 0;
 
-            // Scale alive standing push dynamically with gun power; keep a solid push floor on EVERY standing hit so repeated
-            // shots visibly drive the body backward along the bullet direction instead of absorbing into balance stiffness!
+            // Scale alive standing push dynamically with gun power so light SMG/Pistol rounds produce crisp
+            // recoverable staggers (~22-36 Ns) while Rifles, Shotguns & Snipers drive heavy multi-step stumbles (~44-76 Ns)!
             float aliveScale = Mathf.Lerp(
-                Mathf.Max(config.AliveShotPushScale.Value, 0.78f),
-                Mathf.Min(Mathf.Max(config.AliveShotPushScale.Value, 0.78f) * 1.32f, 1.28f),
+                Mathf.Max(config.AliveShotPushScale.Value * 0.85f, 0.72f),
+                Mathf.Min(Mathf.Max(config.AliveShotPushScale.Value, 0.78f) * 1.28f, 1.24f),
                 shot.Power01);
             float baseAliveImp = shot.TotalImpulse * aliveScale;
             if (isStandingAlive)
-                baseAliveImp = Mathf.Max(baseAliveImp, Mathf.Lerp(32f, 58f, shot.Power01) * config.ShotForceScale.Value);
+                baseAliveImp = Mathf.Max(baseAliveImp, Mathf.Lerp(20f, 56f, shot.Power01) * config.ShotForceScale.Value);
             float desiredImpulse = (isStandingAlive ? baseAliveImp : shot.TotalImpulse * 0.88f) * rapidScale;
 
             // Apply sliding burst budget (protects against multi-pellet shotguns & extreme modded guns)
@@ -865,9 +865,9 @@ namespace DeliriumRavenfield.Core
             WeaponForceNormalizer.RecordTelemetry(shot, budgetedImpulse, localImp, torsoImp, part);
 
             // Consecutive hits progressively amplify backward stagger lean and drop upright resistance so repeated shots push them back naturally
-            float followUpLeanBoost = 1f + 0.09f * Mathf.Min(Mathf.Max(consecutiveAliveHits - 1, 0), 3);
+            float followUpLeanBoost = 1f + 0.11f * Mathf.Min(Mathf.Max(consecutiveAliveHits - 1, 0), 3);
             Vector3 staggerDir = ComputeShotStaggerDirection(shot.Direction, part);
-            float targetLeanAmount = Mathf.Clamp(Mathf.Lerp(0.30f, 0.64f, shot.Power01) * followUpLeanBoost, 0.28f, 0.72f);
+            float targetLeanAmount = Mathf.Clamp(Mathf.Lerp(0.18f, 0.60f, shot.Power01) * followUpLeanBoost, 0.16f, 0.70f);
 
             // Roll defiant fight-back ("ฮึดสู้": clutch wound with left hand, brace upright, visibly raise & aim right gun arm)
             bool suppressCombat = Plugin.LodManager != null && Plugin.LodManager.IsSuppressingWoundedCombat(Actor);
@@ -4206,36 +4206,38 @@ namespace DeliriumRavenfield.Core
             }
             else if (deathAgonyStyle == 2)
             {
-                // Style 2: Legs heavy & still while upper torso, head & arms shift weakly in final breath
-                float armS = fading ? 3.0f : 5.4f;
-                float backS = fading ? 2.8f : 4.6f;
-                float armP = fading ? 3.10f : 2.00f;
-                float backP = fading ? 3.50f : 2.40f;
-                float armA = (fading ? 0.18f : 0.42f) * inten;
-                float elbA = (fading ? 0.22f : 0.48f) * inten;
-                float backA = (fading ? 0.10f : 0.24f) * inten;
+                // Style 2: Legs heavy & still while upper torso, head & arms shift visibly on Wave 1, then fade out on Wave 2
+                float armS = fading ? 2.4f : 6.2f;
+                float backS = fading ? 2.2f : 5.2f;
+                float armP = fading ? 3.40f : 1.55f;
+                float backP = fading ? 3.80f : 1.90f;
+                float armA = (fading ? 0.12f : 0.48f) * inten;
+                float elbA = (fading ? 0.14f : 0.56f) * inten;
+                float backA = (fading ? 0.06f : 0.28f) * inten;
+                float damp = fading ? 1.38f : 1.02f;
                 string cmd = string.Format(ic,
-                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness=1.8 armDamping=1.05 backDamping=1.10 legDamping=1.20 armPeriod={2:F2} backPeriod={3:F2} legPeriod=4.0 armAmplitude={4:F2} elbowAmplitude={5:F2} backAmplitude={6:F2} legAmplitude=0.04 kneeAmplitude=0.05 rollOverFlag=false mask=ub",
-                    armS, backS, armP, backP, armA, elbA, backA);
+                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness=1.8 armDamping={7:F2} backDamping={7:F2} legDamping=1.35 armPeriod={2:F2} backPeriod={3:F2} legPeriod=4.0 armAmplitude={4:F2} elbowAmplitude={5:F2} backAmplitude={6:F2} legAmplitude=0.03 kneeAmplitude=0.04 rollOverFlag=false mask=ub",
+                    armS, backS, armP, backP, armA, elbA, backA, damp);
                 nm_msg_send_text(Agent, WorldEntry.World, cmd);
             }
             else
             {
-                // Style 0: Slow, heavy full-body dying breath / subtle knee & arm shift before going completely still
-                float armS = fading ? 2.8f : 5.0f;
-                float backS = fading ? 2.6f : 4.5f;
-                float legS = fading ? 2.4f : 4.0f;
-                float armP = fading ? 3.20f : 2.10f;
-                float backP = fading ? 3.50f : 2.45f;
-                float legP = fading ? 3.60f : 2.55f;
-                float armA = (fading ? 0.16f : 0.36f) * inten;
-                float elbA = (fading ? 0.18f : 0.44f) * inten;
-                float backA = (fading ? 0.10f : 0.22f) * inten;
-                float legA = (fading ? 0.08f : 0.18f) * inten;
-                float kneeA = (fading ? 0.12f : 0.30f) * inten;
+                // Style 0: Distinct dying breath / knee & arm shift on Wave 1, smoothly fading to stillness on Wave 2
+                float armS = fading ? 2.3f : 6.0f;
+                float backS = fading ? 2.1f : 5.2f;
+                float legS = fading ? 2.0f : 4.8f;
+                float armP = fading ? 3.50f : 1.60f;
+                float backP = fading ? 3.80f : 1.95f;
+                float legP = fading ? 3.90f : 2.05f;
+                float armA = (fading ? 0.11f : 0.44f) * inten;
+                float elbA = (fading ? 0.13f : 0.54f) * inten;
+                float backA = (fading ? 0.06f : 0.26f) * inten;
+                float legA = (fading ? 0.05f : 0.22f) * inten;
+                float kneeA = (fading ? 0.08f : 0.36f) * inten;
+                float damp = fading ? 1.38f : 1.02f;
                 string cmd = string.Format(ic,
-                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness={2:F2} armDamping=1.05 backDamping=1.10 legDamping=1.12 armPeriod={3:F2} backPeriod={4:F2} legPeriod={5:F2} armAmplitude={6:F2} elbowAmplitude={7:F2} backAmplitude={8:F2} legAmplitude={9:F2} kneeAmplitude={10:F2} rollOverFlag=false mask=fb",
-                    armS, backS, legS, armP, backP, legP, armA, elbA, backA, legA, kneeA);
+                    "bodyWrithe start=true armStiffness={0:F2} backStiffness={1:F2} legStiffness={2:F2} armDamping={11:F2} backDamping={11:F2} legDamping={11:F2} armPeriod={3:F2} backPeriod={4:F2} legPeriod={5:F2} armAmplitude={6:F2} elbowAmplitude={7:F2} backAmplitude={8:F2} legAmplitude={9:F2} kneeAmplitude={10:F2} rollOverFlag=false mask=fb",
+                    armS, backS, legS, armP, backP, legP, armA, elbA, backA, legA, kneeA, damp);
                 nm_msg_send_text(Agent, WorldEntry.World, cmd);
             }
         }
@@ -4318,7 +4320,7 @@ namespace DeliriumRavenfield.Core
             float pwr = shot.Power01;
             Vector3 safePoint = ClampPointToLivePart(part, point);
             dyingStaggerDir = ComputeShotStaggerDirection(shot.Direction, part);
-            dyingLeanAmount = Mathf.Lerp(0.36f, 0.68f, pwr);
+            dyingLeanAmount = Mathf.Lerp(0.26f, 0.48f, pwr);
             dyingLeanArmed = false;
 
             BrakeCounterRunningVelocity(shot.Direction, pwr);
@@ -4342,7 +4344,7 @@ namespace DeliriumRavenfield.Core
             nm_agent_set_override(Agent, "shot", "reachForWound", 1f);
             nm_agent_set_override(Agent, "shot", "timeBeforeReachForWound", 0.08f);
             nm_agent_set_override(Agent, "shot", "grabHoldTime", dyingStaggerDuration + 1.5f);
-            nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(9.6f, 8.0f, pwr));
+            nm_agent_set_override(Agent, "shot", "bodyStiffness", Mathf.Lerp(10.4f, 8.8f, pwr));
             nm_agent_set_override(Agent, "shot", "noReachRight", staggerDefiantFightBack ? 1f : 0f);
             nm_agent_set_override(Agent, "shot", "useHeadLook", staggerDefiantFightBack ? 1f : 0f);
             float dyingPain = staggerDefiantFightBack
@@ -4351,33 +4353,46 @@ namespace DeliriumRavenfield.Core
             nm_agent_set_override(Agent, "shot", "spinePainMultiplier", dyingPain);
             nm_agent_set_override(Agent, "shot", "useCatchFallOnFall", config.EnableEnvironmentReactions.Value ? 1f : 0f);
             nm_agent_set_override(Agent, "shot", "timeBeforeCollapseWoundLeg", isLegHit ? 0.20f : 0.85f);
-            nm_agent_set_override(Agent, "stayUpright", "stiffness", isLegHit ? 0.75f : Mathf.Lerp(1.8f, 0.95f, pwr));
+            nm_agent_set_override(Agent, "stayUpright", "stiffness", isLegHit ? 0.90f : Mathf.Lerp(3.2f, 1.8f, pwr));
             nm_agent_set_override(Agent, "leanInDirection", "leanAmount", dyingLeanAmount);
             nm_agent_set_override(Agent, "shotRelax", "relaxPeriod", dyingStaggerDuration * 0.65f);
 
-            // Grounded heavy directional stagger impulse (36..62 N*s scaled by ShotForceScale) so the soldier
-            // stumbles 2-3 heavy steps along the bullet direction clutching the wound without getting launched off their feet!
-            float minStaggerImp = Mathf.Lerp(36f, 62f, pwr) * config.ShotForceScale.Value;
-            float desiredImpulse = Mathf.Max(shot.TotalImpulse * Mathf.Lerp(0.98f, 1.22f, pwr), minStaggerImp) * rapidScale;
+            // Grounded directional stagger impulse (30..48 N*s scaled by ShotForceScale) so the dying soldier genuinely
+            // stumbles 2-3 heavy steps over 1.4-2.2s clutching the wound & slumping into walls instead of toppling in 0.7s!
+            float targetStaggerImp = Mathf.Lerp(30f, 48f, pwr) * config.ShotForceScale.Value;
+            float desiredImpulse = Mathf.Min(Mathf.Max(shot.TotalImpulse * 0.86f, targetStaggerImp * 0.92f), targetStaggerImp * 1.12f) * rapidScale;
             float budgeted = ConsumeBurstBudget(desiredImpulse);
             ApplyNaturalDistributedImpulse(part, safePoint, shot.Direction, budgeted, out float sLocal, out float sTorso, standingAlive: true);
             WeaponForceNormalizer.RecordTelemetry(shot, budgeted, sLocal, sTorso, part);
 
             // Launch native NM ShotTask:
-            // - Torso/arm hits start at nmHealth=118 (stayUpright + reachForWound + bodyBalance steps) so the bot visibly
-            //   clutches the bleeding wound and staggers 1-3 steps before mid-stagger shotRelax buckles their knees!
+            // - Torso/arm hits start at nmHealth=145 (strong enough stayUpright + reachForWound + bodyBalance steps) so the
+            //   soldier visibly clutches the wound and staggers 1.4-2.2s before mid-stagger shotRelax buckles their knees!
             // - Leg hits start at nmHealth=78 + shotRelax + injury so the wounded leg buckles immediately.
             lastShotTaskTime = Time.time;
-            float initNmHealth = isLegHit ? 78f : 118f;
+            float initNmHealth = isLegHit ? 78f : 145f;
             nm_agent_task_shot_force(Agent, WorldEntry.World, shot.WeaponSet, part, ToNmVec(safePoint), ToNmVec(shot.Direction), initNmHealth, shot.TaskForce);
             nm_agent_set_dead(Agent, 0);
             SendCleanLeanInDirection(dyingStaggerDir, dyingLeanAmount);
 
-            // Enable RDR2/GTA IV wall/obstacle slump reaction while stumbling backward into walls, pillars, or desks!
+            // Enable RDR2/GTA IV wall/obstacle slump ONLY when a real wall/obstacle actually exists behind the soldier!
+            // NOTE: Sending balancerCollisionsReaction with default zero objectBehindVictimPos tells Rust extras_fall.rs
+            // to invent a phantom hip-high wall 0.4m behind the soldier, prematurely collapsing DyingStagger in 0.7s in open fields!
             if (config.EnableEnvironmentReactions.Value)
             {
-                nm_msg_send_text(Agent, WorldEntry.World,
-                    "balancerCollisionsReaction start=true numStepsTillSlump=2 stable2SlumpTime=0.75 impactLegStiffReduction=0.45 slumpLegStiffReduction=0.85 slumpLegStiffRate=1.4");
+                Vector3 probeOrigin = safePoint;
+                Vector3 probeDir = Vector3.ProjectOnPlane(dyingStaggerDir, Vector3.up);
+                if (probeDir.sqrMagnitude > 1e-4f &&
+                    Physics.Raycast(probeOrigin, probeDir.normalized, out RaycastHit wallHit, 2.2f * scale, DeliriumRuntime.RavenfieldGroundMask, QueryTriggerInteraction.Ignore) &&
+                    Mathf.Abs(wallHit.normal.y) < 0.45f)
+                {
+                    var icW = System.Globalization.CultureInfo.InvariantCulture;
+                    float[] wPos = ToNmVec(wallHit.point);
+                    float[] wNorm = ToNmVec(wallHit.normal);
+                    nm_msg_send_text(Agent, WorldEntry.World, string.Format(icW,
+                        "balancerCollisionsReaction start=true objectBehindVictimPos={0:F3},{1:F3},{2:F3} objectBehindVictimNormal={3:F3},{4:F3},{5:F3} numStepsTillSlump=2 stable2SlumpTime=0.75 impactLegStiffReduction=0.45 slumpLegStiffReduction=0.85 slumpLegStiffRate=1.4",
+                        wPos[0], wPos[1], wPos[2], wNorm[0], wNorm[1], wNorm[2]));
+                }
             }
 
             if (isLegHit)
