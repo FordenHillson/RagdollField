@@ -30,6 +30,7 @@ namespace DeliriumRavenfield.Patches
         private static readonly System.Reflection.MethodInfo ResetCachedVelocityMethod =
             AccessTools.Method(typeof(Actor), "ResetCachedVelocity");
         [ThreadStatic] private static Actor damageInProgressActor;
+        [ThreadStatic] private static Actor updateMovementInProgressActor;
 
         public static string GetRecentDiagnosticForActor(Actor actor)
         {
@@ -402,11 +403,15 @@ namespace DeliriumRavenfield.Patches
                 Vector3 vel = __instance.Velocity();
                 Vector3 curPos = __instance.transform.position;
                 string caller = GetExternalCallerName();
+                bool fromUpdateMovement = __instance == updateMovementInProgressActor || caller == "Actor.UpdateMovement";
                 bool deliriumActive = Plugin.LodManager.TryGetController(__instance, out var existingCtrl) && existingCtrl.IsSimulating;
+                bool isWoundedStanding = deliriumActive && existingCtrl.Phase == RagdollPhase.WoundedStanding;
                 bool isWounded = Plugin.LodManager.TryGetHealthState(__instance, out var hs) && hs.IsWounded;
                 bool recentlyGotUp = IsRecentlyGotUp(__instance);
 
-                if (!deliriumActive && (!isWounded || recentlyGotUp) && __instance.balance > 10f && vel.y > -2.5f && caller == "Actor.UpdateMovement")
+                if ((!deliriumActive || isWoundedStanding) &&
+                    (!isWounded || recentlyGotUp || isWoundedStanding) &&
+                    __instance.balance > 10f && vel.y > -2.5f && fromUpdateMovement)
                 {
                     float directFloorY;
                     bool hasDirectFloor = false;
@@ -494,7 +499,20 @@ namespace DeliriumRavenfield.Patches
                     var m = st.GetFrame(i)?.GetMethod();
                     if (m == null) continue;
                     string dt = m.DeclaringType != null ? m.DeclaringType.Name : "";
-                    if (dt.Contains("Patch_Actor_") || m.Name.Contains("DMD<") || m.Name == "FallOver" || m.Name == "KnockOver")
+                    if (m.Name.StartsWith("DMD<", StringComparison.Ordinal))
+                    {
+                        int lt = m.Name.IndexOf('<');
+                        int gt = m.Name.IndexOf('>', lt + 1);
+                        if (gt > lt + 1)
+                        {
+                            string inner = m.Name.Substring(lt + 1, gt - lt - 1).Replace("::", ".");
+                            if (inner.EndsWith(".FallOver", StringComparison.Ordinal) || inner.EndsWith(".KnockOver", StringComparison.Ordinal))
+                                continue;
+                            return inner;
+                        }
+                        continue;
+                    }
+                    if (dt.Contains("Patch_Actor_") || m.Name == "FallOver" || m.Name == "KnockOver")
                         continue;
                     return string.IsNullOrEmpty(dt) ? m.Name : $"{dt}.{m.Name}";
                 }
@@ -592,6 +610,7 @@ namespace DeliriumRavenfield.Patches
 
                 var raggy = thisField.GetValue(__instance) as ActiveRaggy;
                 if (raggy == null) return;
+                if (Plugin.LodManager != null && Plugin.LodManager.IsOwnedByDelirium(raggy)) return;
                 var actor = raggy.GetComponentInParent<Actor>();
                 if (actor == null || actor.dead || actor.IsSeated() || actor.IsOnLadder() || actor.immersedInWater) return;
                 if (ActorManager.instance != null && actor == ActorManager.instance.player) return;
@@ -666,6 +685,18 @@ namespace DeliriumRavenfield.Patches
         [HarmonyPatch(typeof(Actor), "UpdateGetup")]
         private static class Patch_Actor_UpdateGetup
         {
+            private static bool Prefix(Actor __instance)
+            {
+                if (__instance != null && Plugin.LodManager != null &&
+                    Plugin.LodManager.TryGetController(__instance, out var ctrl) &&
+                    (ctrl.IsSimulating || ctrl.Phase == RagdollPhase.DeadFrozen))
+                {
+                    ActorRagdollController.CancelVanillaGetUpState(__instance);
+                    return false;
+                }
+                return true;
+            }
+
             private static void Postfix(Actor __instance)
             {
                 if (!Plugin.ConfigInstance.Enabled.Value) return;
@@ -676,6 +707,18 @@ namespace DeliriumRavenfield.Patches
         [HarmonyPatch(typeof(Actor), "FinishGettingUp")]
         private static class Patch_Actor_FinishGettingUp
         {
+            private static bool Prefix(Actor __instance)
+            {
+                if (__instance != null && Plugin.LodManager != null &&
+                    Plugin.LodManager.TryGetController(__instance, out var ctrl) &&
+                    (ctrl.IsSimulating || ctrl.Phase == RagdollPhase.DeadFrozen))
+                {
+                    ActorRagdollController.CancelVanillaGetUpState(__instance);
+                    return false;
+                }
+                return true;
+            }
+
             private static void Postfix(Actor __instance)
             {
                 if (!Plugin.ConfigInstance.Enabled.Value) return;
@@ -690,14 +733,23 @@ namespace DeliriumRavenfield.Patches
         [HarmonyPatch(typeof(Actor), "UpdateMovement")]
         private static class Patch_Actor_UpdateMovement
         {
-            private static bool Prefix(Actor __instance)
+            private static bool Prefix(Actor __instance, out Actor __state)
             {
-                if (__instance == null || Plugin.LodManager == null) return true;
-                return !Plugin.LodManager.IsSuppressingMovement(__instance);
+                __state = updateMovementInProgressActor;
+                if (__instance == null || Plugin.LodManager == null)
+                {
+                    updateMovementInProgressActor = __instance;
+                    return true;
+                }
+                if (Plugin.LodManager.IsSuppressingMovement(__instance))
+                    return false;
+                updateMovementInProgressActor = __instance;
+                return true;
             }
 
-            private static void Postfix(Actor __instance)
+            private static void Postfix(Actor __instance, Actor __state)
             {
+                updateMovementInProgressActor = __state;
                 if (__instance == null) return;
                 if (pendingSafeStandPos.TryGetValue(__instance, out Vector3 safePos))
                 {
@@ -708,6 +760,12 @@ namespace DeliriumRavenfield.Patches
                         RefreshActorCoyoteTime(__instance);
                     }
                 }
+            }
+
+            private static Exception Finalizer(Exception __exception, Actor __state)
+            {
+                updateMovementInProgressActor = __state;
+                return __exception;
             }
         }
 

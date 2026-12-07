@@ -103,6 +103,8 @@ namespace DeliriumRavenfield.Core
             HarmonyLib.AccessTools.Method(typeof(Actor), "GetUp");
         private static readonly System.Reflection.FieldInfo ForceAnimatorNeverCullField =
             HarmonyLib.AccessTools.Field(typeof(Actor), "forceAnimatorNeverCull");
+        private static readonly System.Reflection.FieldInfo ActiveRaggyAnimatedRenderersField =
+            HarmonyLib.AccessTools.Field(typeof(ActiveRaggy), "animatedRenderers");
         private static readonly int AnimParRagdolled = Animator.StringToHash("ragdolled");
         private static readonly int AnimParOnBack = Animator.StringToHash("onBack");
         private const int RagdollAnimLayer = 2;
@@ -274,6 +276,47 @@ namespace DeliriumRavenfield.Core
             woundedCombat = new WoundedCombatController(actor, config);
         }
 
+        public static bool IsGroundOrIncapacitatedCondition(WoundedCondition cond)
+        {
+            return cond == WoundedCondition.CrawlingOneLeg ||
+                   cond == WoundedCondition.CrawlingTwoLegs ||
+                   cond == WoundedCondition.FallenStomachClutch ||
+                   cond == WoundedCondition.SurrenderingGround;
+        }
+
+        public static bool IsVanillaGetUpInProgress(Actor actor)
+        {
+            if (actor == null || actor.dead) return false;
+            if (actor.fallenOver && (actor.wantsToGetUp || !actor.getupAction.TrueDone()))
+                return true;
+            if (actor.ragdoll != null)
+            {
+                var st = actor.ragdoll.state;
+                if (st == ActiveRaggy.State.PreInterpolate || st == ActiveRaggy.State.Interpolate)
+                    return true;
+            }
+            return false;
+        }
+
+        public static void CancelVanillaGetUpState(Actor actor)
+        {
+            if (actor == null) return;
+            try
+            {
+                actor.getupAction.Stop();
+                actor.wantsToGetUp = false;
+                if (actor.ragdoll != null)
+                {
+                    var st = actor.ragdoll.state;
+                    if (st == ActiveRaggy.State.PreInterpolate || st == ActiveRaggy.State.Interpolate)
+                    {
+                        actor.ragdoll.StopAllCoroutines();
+                    }
+                }
+            }
+            catch { }
+        }
+
         public bool EnsureTakenOver(bool startBalanced, bool alreadyFallen)
         {
             if (IsSimulating) return true;
@@ -292,9 +335,41 @@ namespace DeliriumRavenfield.Core
 
             try
             {
-                // 1. Make sure ActiveRaggy is showing ragdollObject with transforms copied from animatedObject
-                wasFallenBeforeTakeover = alreadyFallen || Actor.fallenOver || Actor.ragdoll.IsRagdoll();
-                if (!Actor.ragdoll.IsRagdoll())
+                // 1. Capture ActiveRaggy state BEFORE cancelling any in-progress vanilla GetUp so we never
+                // overwrite the live fallen/rising ragdollTransforms with animatedObject's standing pose!
+                ActiveRaggy.State prevRaggyState = Actor.ragdoll.state;
+                CancelVanillaGetUpState(Actor);
+                wasFallenBeforeTakeover = alreadyFallen || Actor.fallenOver || prevRaggyState != ActiveRaggy.State.Animate;
+                if (prevRaggyState == ActiveRaggy.State.PreInterpolate || prevRaggyState == ActiveRaggy.State.Interpolate)
+                {
+                    Actor.ragdoll.state = ActiveRaggy.State.Ragdoll;
+                    Actor.ragdoll.ragdollObject.SetActive(true);
+                    if (Actor.ragdoll.autoDisableColliders && Actor.ragdoll.animatedColliders != null)
+                    {
+                        for (int ci = 0; ci < Actor.ragdoll.animatedColliders.Length; ci++)
+                        {
+                            var c = Actor.ragdoll.animatedColliders[ci];
+                            if (c != null) c.enabled = false;
+                        }
+                    }
+                    if (Actor.ragdoll.controlRenderers)
+                    {
+                        if (ActiveRaggyAnimatedRenderersField?.GetValue(Actor.ragdoll) is Renderer[] animRenderers)
+                        {
+                            for (int ri = 0; ri < animRenderers.Length; ri++)
+                            {
+                                var r = animRenderers[ri];
+                                if (r != null) r.enabled = false;
+                            }
+                        }
+                        if (Actor.skinnedRenderer != null)
+                            Actor.skinnedRenderer.enabled = false;
+                    }
+                    if (Actor.skinnedRendererRagdoll != null)
+                        Actor.skinnedRendererRagdoll.enabled = true;
+                    Physics.SyncTransforms();
+                }
+                else if (!Actor.ragdoll.IsRagdoll())
                 {
                     Actor.ragdoll.Ragdoll(Actor.Velocity());
                 }
@@ -1210,10 +1285,33 @@ namespace DeliriumRavenfield.Core
             if (Actor == null || health == null || Actor.dead || !health.IsWounded) return;
             HealthState = health;
 
-            bool isGround = health.Condition == WoundedCondition.CrawlingOneLeg ||
-                            health.Condition == WoundedCondition.CrawlingTwoLegs ||
-                            health.Condition == WoundedCondition.FallenStomachClutch ||
-                            health.Condition == WoundedCondition.SurrenderingGround;
+            bool isGround = IsGroundOrIncapacitatedCondition(health.Condition);
+            if (!isGround && IsVanillaGetUpInProgress(Actor))
+                return;
+
+            if (!isGround && Actor.fallenOver)
+            {
+                if (health.Condition == WoundedCondition.HoppingOneLeg)
+                {
+                    health.IsFallenWithOneDeadLeg = true;
+                    health.ResolveCondition();
+                    isGround = true;
+                }
+                else if (health.Condition == WoundedCondition.Surrendering)
+                {
+                    health.IsFallenWhileSurrendering = true;
+                    health.ResolveCondition();
+                    isGround = true;
+                }
+                else
+                {
+                    if (!EnsureTakenOver(startBalanced: false, alreadyFallen: true)) return;
+                    nm_agent_set_dead(Agent, 0);
+                    EnterActiveFallenState();
+                    return;
+                }
+            }
+
             if (!EnsureTakenOver(startBalanced: !isGround, alreadyFallen: isGround)) return;
 
             nm_agent_set_dead(Agent, 0);
@@ -2668,7 +2766,26 @@ namespace DeliriumRavenfield.Core
                 {
                     if (safelyStandingOnFloor)
                     {
-                        BeginBlendBackToStanding();
+                        if (HealthState != null && HealthState.IsWounded)
+                        {
+                            if (IsGroundOrIncapacitatedCondition(HealthState.Condition))
+                            {
+                                TransitionToWoundedBehavior(HealthState);
+                            }
+                            else if (!Actor.fallenOver)
+                            {
+                                SyncActorRootToFloor(new Vector3(staggerPelvis.x, staggerFloorY, staggerPelvis.z));
+                                TransitionToWoundedBehavior(HealthState);
+                            }
+                            else
+                            {
+                                BeginBlendBackToStanding();
+                            }
+                        }
+                        else
+                        {
+                            BeginBlendBackToStanding();
+                        }
                     }
                     else
                     {
@@ -2741,6 +2858,7 @@ namespace DeliriumRavenfield.Core
 
                 // If somehow recovered onto feet without falling AND actually standing tall upright on solid ground, allow stand recovery
                 if (!hasFallen && settled && !wasFallenBeforeTakeover && !activeFallenBehaviorActive &&
+                    !(HealthState != null && IsGroundOrIncapacitatedCondition(HealthState.Condition)) &&
                     fallenElapsed >= 0.35f &&
                     Mathf.Abs(lastComVel.y) < 0.35f &&
                     CheckLivePelvisFloorSupport(1.35f * scale, out Vector3 standPelvis, out _, out float standHipH) &&
@@ -3109,15 +3227,15 @@ namespace DeliriumRavenfield.Core
             fallenTaskStopped = false;
 
             if (Actor == null || Actor.dead) return;
+            CancelVanillaGetUpState(Actor);
+            if (Actor.animator != null)
+            {
+                Actor.animator.SetBool(AnimParRagdolled, true);
+                Actor.animator.SetLayerWeight(RagdollAnimLayer, 1f);
+            }
             if (!Actor.fallenOver)
             {
                 Actor.fallenOver = true;
-                Actor.wantsToGetUp = false;
-                if (Actor.animator != null)
-                {
-                    Actor.animator.SetBool(AnimParRagdolled, true);
-                    Actor.animator.SetLayerWeight(RagdollAnimLayer, 1f);
-                }
                 try { Actor.controller?.StartRagdoll(); } catch { }
                 if (!keepWeaponVisible && Actor.HasUnholsteredWeapon() && Actor.activeWeapon != null)
                     Actor.activeWeapon.gameObject.SetActive(false);
@@ -3339,6 +3457,7 @@ namespace DeliriumRavenfield.Core
             ReleaseNativeOnly();
             RestoreRagdollRigidbodies();
 
+            CancelVanillaGetUpState(Actor);
             Actor.SetPositionAndRotation(standPos, Quaternion.LookRotation(forward.normalized, Vector3.up));
             Patches.RavenfieldPatches.ResetActorFallAndParachuteState(Actor, standPos.y);
             if (!IsPlayer)
@@ -3466,6 +3585,7 @@ namespace DeliriumRavenfield.Core
                 Actor.animator.SetBool(AnimParRagdolled, true);
                 Actor.animator.SetBool(AnimParOnBack, faceUp);
                 Actor.animator.SetLayerWeight(RagdollAnimLayer, 1f);
+                try { Actor.animator.Update(0f); } catch { }
             }
 
             Actor.fallenOver = true;
@@ -5043,6 +5163,25 @@ namespace DeliriumRavenfield.Core
 
         private void RequestGetUpFromFallen()
         {
+            if (HealthState != null && HealthState.IsWounded)
+            {
+                if (HealthState.Condition == WoundedCondition.HoppingOneLeg)
+                {
+                    HealthState.IsFallenWithOneDeadLeg = true;
+                    HealthState.ResolveCondition();
+                }
+                else if (HealthState.Condition == WoundedCondition.Surrendering)
+                {
+                    HealthState.IsFallenWhileSurrendering = true;
+                    HealthState.ResolveCondition();
+                }
+                if (IsGroundOrIncapacitatedCondition(HealthState.Condition))
+                {
+                    TransitionToWoundedBehavior(HealthState);
+                    return;
+                }
+            }
+
             if (!IsPlayer && config.EnablePureDeliriumGetUp.Value && Agent != IntPtr.Zero && WorldEntry != null)
             {
                 StartPureDeliriumGetUp();

@@ -410,8 +410,12 @@ namespace DeliriumRavenfield.Core
                     actor.health = mirroredHp;
 
                 // Promote distant wounded bot into full Delirium simulation when it enters LOD range
-                bool isSimulating = controllers.TryGetValue(actor, out var existingCtrl) && existingCtrl.IsSimulating;
-                if (!isSimulating && !actor.IsSeated() && !actor.IsOnLadder() && IsWithinLodRange(actor))
+                // (Wait until any in-progress vanilla Actor.GetUp or BlendingToStand finishes before re-entering WoundedStanding!)
+                bool alreadyOwned = controllers.TryGetValue(actor, out var existingCtrl) &&
+                                    (existingCtrl.IsSimulating || existingCtrl.Phase == RagdollPhase.BlendingToStand);
+                bool isGroundCond = ActorRagdollController.IsGroundOrIncapacitatedCondition(hs.Condition);
+                bool waitingVanillaGetUp = !isGroundCond && ActorRagdollController.IsVanillaGetUpInProgress(actor);
+                if (!alreadyOwned && !waitingVanillaGetUp && !actor.IsSeated() && !actor.IsOnLadder() && IsWithinLodRange(actor))
                 {
                     var ctrl = TryAcquireForWounded(actor);
                     ctrl?.SyncFromHealthState(hs);

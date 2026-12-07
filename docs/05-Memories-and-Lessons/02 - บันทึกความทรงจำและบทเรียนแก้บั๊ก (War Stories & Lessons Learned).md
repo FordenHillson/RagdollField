@@ -13,8 +13,8 @@ tags:
   - memories
   - engineering-principles
 created: 2026-12-04
-updated: 2026-12-04
-version: 1.4.0
+updated: 2026-12-07
+version: 1.4.1
 ---
 
 # 🧠 บันทึกความทรงจำและบทเรียนแก้บั๊ก (War Stories & Lessons Learned)
@@ -176,6 +176,19 @@ version: 1.4.0
 - **อาการ:** `RF_v13` ยืน Idle เอนหลัง `-11.5°`, `spine_0` ชนลิมิต `-14.3°`, และมี Contact 7 ชิ้น (`0x8805b`) เทียบกับ Homer ที่มีแค่เท้า 2 ข้าง (`0x48`)
 - **ต้นตอ:** `homer-own.json` มีแนวสันหลังเป็นรูป S-Curve (`Spine0` เยื้องหลัง `-3cm`, `Neck` เยื้องหน้า `+9.9cm`) เมื่อเราส่งแนวสันหลังตรงดิ่งให้ `Build::fit` ตัว Solver จึงหมุนเชิงกรานและอกชดเชยจนเกิดออฟเซ็ตถาวร
 - **วิธีแก้ & บทเรียน:** ปรับ `fitJoints` ใน `SkeletonMapper.cs` ให้เรียงตาม S-Curve กายวิภาคของ Homer ขณะคง `restFrames` จริงของสกินไว้ → Idle Contact เหลือ `0x48` (0 Self-Collision!) และ `meanJErr` ลดจาก `4.1°` เหลือ `2.9°`!
+
+---
+
+### 17. บอทล้มแล้วกระพริบยืน–กลับไปล้มใหม่วนลูป (v1.4.1)
+- **อาการ:** บอทที่ล้มลงพื้นแล้วกำลังลุกขึ้นยืน กระพริบวาร์ปกลับมายืน 1 เฟรมแล้วร่วงกลับลงไปนอนล้มใหม่วนลูปซ้ำไปมาไม่หยุด
+- **ต้นตอ (หลาย Race ซ้อนกัน):**
+  1. `HandBackToRavenfieldGetUp()` ตั้ง `Phase = Animated` + `Actor.fallenOver = true` แล้วเรียก `Actor.GetUp()` (`PreInterpolate` 2s) แต่ **เฟรมถัดมา** `LodManager.TickMapWideHealthStates()` เห็นว่าบอทที่บาดเจ็บท่ายืน (`ChestHurt`/`StomachHurt`/`ArmOffhandDisabled`) มี `hs.IsWounded && !isSimulating` จึงเรียก `SyncFromHealthState()` ดึงกลับมาทันที → `EnsureTakenOver()` เห็น `ActiveRaggy.IsRagdoll() == false` (ระหว่าง `PreInterpolate`) เลยเรียก `Ragdoll()` ก๊อปปี้ท่ายืนจาก `animatedObject` ทับ แล้วเข้า `WoundedStanding` (กระพริบยืน!) ก่อนจะเจอ `Actor.fallenOver == true` แล้วร่วงกลับเข้า `ActiveFallen` วนลูปไม่รู้จบ
+  2. การเข้าคุม Delirium กลาง `PreInterpolate`/`Interpolate` ไม่ได้หยุด Coroutine `SyncAnimatorPosition` และไม่ได้ล้าง `getupAction`/`wantsToGetUp`
+  3. เกราะกัน `FallOver` ปลอมใน `Patch_Actor_FallOver` เช็ก `caller == "Actor.UpdateMovement"` ผ่าน StackTrace ที่ข้ามเฟรม `DMD<...>` ทำให้ข้าม `DMD<Actor::UpdateMovement>` เองไปด้วย จนเกราะกันล้มซ้ำไม่เคยทำงาน!
+- **วิธีแก้ & บทเรียน:**
+  - เพิ่ม `IsVanillaGetUpInProgress()` และ `CancelVanillaGetUpState()` ให้ `TickMapWideHealthStates()` รอจน `Actor.FinishGettingUp()` จบก่อนค่อยเข้า `WoundedStanding` และหยุด Coroutine/getupAction เสมอเมื่อเข้าคุมกลางคัน (โดยคง `ragdollTransforms` เดิมไว้เมื่ออยู่ใน `PreInterpolate`/`Interpolate`)
+  - ใช้ `[ThreadStatic] updateMovementInProgressActor` ใน `Patch_Actor_UpdateMovement` แทนการเดาจาก StackTrace `DMD<...>` และคุ้มครองทั้ง `WoundedStanding` และบอทที่เพิ่งลุกยืนบนพื้นแข็งจริง
+  - **หลักคิด:** *"State Machine ที่ส่งมือข้ามกันระหว่าง Mod กับ Game Coroutine (2 วินาที) ต้องเช็ก In-Flight Transition ของอีกฝั่งเสมอ และห้ามเทียบชื่อ StackFrame ใน Harmony เพราะ DMD wrapper เปลี่ยนชื่อเมธอด"*
 
 ---
 
