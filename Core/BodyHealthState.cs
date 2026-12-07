@@ -85,6 +85,7 @@ namespace DeliriumRavenfield.Core
         public float RightLegMaxHp { get; private set; }
 
         public float Blood { get; private set; } = 100f;
+        public float CumulativeRawDamage { get; private set; }
         public float TotalBleedRate { get; private set; }
         public bool BleedingStoppedByMedkit { get; private set; }
         public int BleedingFollowUpHits { get; private set; }
@@ -127,6 +128,7 @@ namespace DeliriumRavenfield.Core
         public bool RightArmRuined => RightArmHp <= 0.01f;
         public bool StomachRuined => StomachHp <= 0.01f;
         public bool ChestRuined => ChestHp <= 0.01f;
+        public bool AnyZoneRuined => LeftLegRuined || RightLegRuined || LeftArmRuined || RightArmRuined || StomachRuined || ChestRuined;
         public bool IsBleeding => TotalBleedRate > 0.01f && !BleedingStoppedByMedkit;
         public bool IsWounded => Condition != WoundedCondition.Healthy;
         public bool IsDeadByLocational =>
@@ -177,6 +179,7 @@ namespace DeliriumRavenfield.Core
             RightLegHp = RightLegMaxHp;
 
             Blood = 100f;
+            CumulativeRawDamage = 0f;
             TotalBleedRate = 0f;
             BleedingStoppedByMedkit = false;
             BleedingFollowUpHits = 0;
@@ -319,11 +322,30 @@ namespace DeliriumRavenfield.Core
             if (isCritical) return 12;
             if (actor == null) return 10;
 
+            bool useRag = false;
+            float headHeightRef = 1.60f;
             try
             {
                 if (actor.ragdoll != null)
                 {
-                    bool useRag = actor.ragdoll.IsRagdoll();
+                    useRag = actor.ragdoll.state != ActiveRaggy.State.Animate;
+                    Transform headTf = null;
+                    try
+                    {
+                        headTf = useRag
+                            ? actor.ragdoll.HumanBoneTransformRagdoll(HumanBodyBones.Head)
+                            : actor.ragdoll.HumanBoneTransformAnimated(HumanBodyBones.Head);
+                    }
+                    catch { }
+                    if (headTf != null)
+                    {
+                        if ((headTf.position - hitPoint).sqrMagnitude <= 0.21f * 0.21f)
+                            return 12;
+                        float localHeadY = actor.transform.InverseTransformPoint(headTf.position).y;
+                        if (localHeadY > 0.5f)
+                            headHeightRef = localHeadY;
+                    }
+
                     var map = new (HumanBodyBones bone, int part)[]
                     {
                         (HumanBodyBones.Head, 12),
@@ -367,16 +389,36 @@ namespace DeliriumRavenfield.Core
                         }
                     }
                     if (bestDist < 4f) return bestPart;
+
+                    GameObject searchRoot = useRag ? actor.ragdoll.ragdollObject : actor.ragdoll.animatedObject;
+                    if (searchRoot != null)
+                    {
+                        var children = searchRoot.GetComponentsInChildren<Transform>(false);
+                        for (int ci = 0; ci < children.Length; ci++)
+                        {
+                            var t = children[ci];
+                            if (t == null) continue;
+                            if (t.name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                (t.position - hitPoint).sqrMagnitude <= 0.22f * 0.22f)
+                            {
+                                return 12;
+                            }
+                        }
+                    }
                 }
             }
             catch { }
 
-            // Fallback height + lateral heuristic relative to actor root
+            if (useRag)
+                return 10;
+
+            // Fallback height + lateral heuristic relative to actor root (standing only; scaled to actual skin height)
             Vector3 local = actor.transform.InverseTransformPoint(hitPoint);
-            if (local.y > 1.48f) return 12;
-            if (local.y < 0.85f) return local.x < 0f ? 2 : 5;
-            if (Mathf.Abs(local.x) > 0.24f && local.y > 1.0f) return local.x < 0f ? 14 : 18;
-            if (local.y < 1.16f) return 8;
+            float hScale = Mathf.Clamp(headHeightRef / 1.60f, 0.55f, 1.35f);
+            if (local.y > 1.35f * hScale) return 12;
+            if (local.y < 0.85f * hScale) return local.x < 0f ? 2 : 5;
+            if (Mathf.Abs(local.x) > 0.24f * hScale && local.y > 1.0f * hScale) return local.x < 0f ? 14 : 18;
+            if (local.y < 1.16f * hScale) return 8;
             return 10;
         }
 
@@ -439,10 +481,13 @@ namespace DeliriumRavenfield.Core
             return sideDot < -0.025f && upDot > -0.14f && upDot < 0.20f;
         }
 
-        public HitOutcome ApplyHit(BodyZone zone, int part, float rawDamage, Vector3 hitPoint, Vector3 hitNormal, Actor attacker)
+        public HitOutcome ApplyHit(BodyZone zone, int part, float rawDamage, Vector3 hitPoint, Vector3 hitNormal, Actor attacker, bool isDowned = false)
         {
             bool wasAlreadyBleeding = IsBleeding;
+            bool wasAlreadyTraumatized = wasAlreadyBleeding || AnyZoneRuined;
+            float bloodBefore = Blood;
             float dmg = Mathf.Max(rawDamage, 1f);
+            CumulativeRawDamage += dmg;
             LastHitPart = Mathf.Clamp(part, 0, 20);
             LastHitZone = zone;
             if (attacker != null && attacker != Actor)
@@ -492,13 +537,16 @@ namespace DeliriumRavenfield.Core
                     ChestDamaged = true;
                     ChestHp = Mathf.Max(0f, ChestHp - dmg);
                     PrimaryTorsoWoundPart = Mathf.Clamp(part, 9, 10);
-                    if (!wasRuined && ChestRuined)
+                    if (ChestRuined)
                     {
-                        newlyRuined = true;
                         lethal = true;
-                        enterDyingStagger = true;
-                        BleedingStoppedByMedkit = false;
-                        AddOrUpdateWound(PrimaryTorsoWoundPart, BodyZone.ChestOther, hitPoint, hitNormal, config.BleedRateChest.Value);
+                        if (!wasRuined)
+                        {
+                            newlyRuined = true;
+                            enterDyingStagger = true;
+                            BleedingStoppedByMedkit = false;
+                            AddOrUpdateWound(PrimaryTorsoWoundPart, BodyZone.ChestOther, hitPoint, hitNormal, config.BleedRateChest.Value);
+                        }
                     }
                     break;
                 }
@@ -595,11 +643,17 @@ namespace DeliriumRavenfield.Core
             RecalculateBleedRate();
             RollPostureProfileForHit(zone, part, hitPoint, hitNormal);
 
-            // Follow-up finish mechanic: 2-3 additional shots while already bleeding out kills immediately!
-            if (wasAlreadyBleeding && !lethal)
+            // Mild trauma blood drain on non-lethal hits so targetFloor never clamps Actor.health damage to 0
+            if (!lethal && Blood >= bloodBefore - 0.01f)
+            {
+                Blood = Mathf.Max(0f, Blood - dmg * 0.12f);
+            }
+
+            // Follow-up finish mechanic: 2-3 additional shots while already bleeding/traumatized kills immediately!
+            if (wasAlreadyTraumatized && !lethal)
             {
                 float now = Time.time;
-                if (now - lastBleedingFollowUpTime >= 0.06f)
+                if (now - lastBleedingFollowUpTime >= 0.03f)
                 {
                     lastBleedingFollowUpTime = now;
                     BleedingFollowUpHits++;
@@ -612,7 +666,16 @@ namespace DeliriumRavenfield.Core
                 }
             }
 
-            if (Blood <= 0f && !lethal)
+            float maxHp = Actor != null && Actor.maxHealth > 1f ? Actor.maxHealth : 100f;
+            float lethalCap = isDowned ? (maxHp * 0.90f) : (maxHp * 1.35f);
+            if (!lethal && CumulativeRawDamage >= lethalCap)
+            {
+                Blood = 0f;
+                lethal = true;
+                enterDyingStagger = false;
+            }
+
+            if (HeadHp <= 0f || HeartFatal || ChestRuined || Blood <= 0f)
             {
                 lethal = true;
             }
@@ -723,6 +786,7 @@ namespace DeliriumRavenfield.Core
             TotalBleedRate = 0f;
             BleedingFollowUpHits = 0;
             Blood = Mathf.Min(100f, Blood + Mathf.Max(healAmount * 0.6f, 35f));
+            CumulativeRawDamage = Mathf.Max(0f, CumulativeRawDamage - healAmount * 0.6f);
 
             // Light recovery on non-ruined torso bruises; ruined limbs stop bleeding
             if (!StomachRuined && StomachDamaged)

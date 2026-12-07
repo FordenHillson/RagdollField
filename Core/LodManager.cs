@@ -397,6 +397,13 @@ namespace DeliriumRavenfield.Core
                 woundedCount++;
 
                 // Bleedout tick for every wounded bot map-wide
+                if (hs.IsDeadByLocational)
+                {
+                    if (!actor.hasHeroArmor && !actor.isInvulnerable)
+                        bleedKillBuffer.Add(actor);
+                    continue;
+                }
+
                 bool bledOut = hs.TickBleed(dt);
                 if (bledOut)
                 {
@@ -412,7 +419,7 @@ namespace DeliriumRavenfield.Core
                 // Promote distant wounded bot into full Delirium simulation when it enters LOD range
                 // (Wait until any in-progress vanilla Actor.GetUp or BlendingToStand finishes before re-entering WoundedStanding!)
                 bool alreadyOwned = controllers.TryGetValue(actor, out var existingCtrl) &&
-                                    (existingCtrl.IsSimulating || existingCtrl.Phase == RagdollPhase.BlendingToStand);
+                                    (existingCtrl.IsSimulating || existingCtrl.Phase == RagdollPhase.BlendingToStand || existingCtrl.Phase == RagdollPhase.DeadFrozen);
                 bool isGroundCond = ActorRagdollController.IsGroundOrIncapacitatedCondition(hs.Condition);
                 bool waitingVanillaGetUp = !isGroundCond && ActorRagdollController.IsVanillaGetUpInProgress(actor);
                 if (!alreadyOwned && !waitingVanillaGetUp && !actor.IsSeated() && !actor.IsOnLadder() && IsWithinLodRange(actor))

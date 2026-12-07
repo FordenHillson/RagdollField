@@ -14,7 +14,7 @@ tags:
   - engineering-principles
 created: 2026-12-04
 updated: 2026-12-07
-version: 1.4.1
+version: 1.4.2
 ---
 
 # 🧠 บันทึกความทรงจำและบทเรียนแก้บั๊ก (War Stories & Lessons Learned)
@@ -189,6 +189,20 @@ version: 1.4.1
   - เพิ่ม `IsVanillaGetUpInProgress()` และ `CancelVanillaGetUpState()` ให้ `TickMapWideHealthStates()` รอจน `Actor.FinishGettingUp()` จบก่อนค่อยเข้า `WoundedStanding` และหยุด Coroutine/getupAction เสมอเมื่อเข้าคุมกลางคัน (โดยคง `ragdollTransforms` เดิมไว้เมื่ออยู่ใน `PreInterpolate`/`Interpolate`)
   - ใช้ `[ThreadStatic] updateMovementInProgressActor` ใน `Patch_Actor_UpdateMovement` แทนการเดาจาก StackTrace `DMD<...>` และคุ้มครองทั้ง `WoundedStanding` และบอทที่เพิ่งลุกยืนบนพื้นแข็งจริง
   - **หลักคิด:** *"State Machine ที่ส่งมือข้ามกันระหว่าง Mod กับ Game Coroutine (2 วินาที) ต้องเช็ก In-Flight Transition ของอีกฝั่งเสมอ และห้ามเทียบชื่อ StackFrame ใน Harmony เพราะ DMD wrapper เปลี่ยนชื่อเมธอด"*
+
+---
+
+### 18. บอท "ตายไม่จริง" แม้โดนยิงหัวหลายนัด (v1.4.2)
+- **อาการ:** บอทล้มลงนอนเหมือนตายแต่เกมไม่นับคิล (หรือซักพักลุกขึ้นมาอีก) และเวลายิงหัวซ้ำหลายนัดมีเลือดสาดและ hitmarker แต่ไม่ตายจริง
+- **ต้นตอ (4 จุดซ้อนกัน):**
+  1. `Hitbox.ProjectileHit` บนบอทนอน/บาดเจ็บมักส่ง `isCriticalHit == false` แล้ว `nm_agent_nearest_part` โดนแขน/ไหล่ที่กุมแผลบังหน้าแย่งเป็น `Arm`/`Chest`, ส่วนบอทที่ไม่ได้ Simulate (`PreInterpolate`/`Interpolate` หรือนอก LOD) ใช้ `EstimatePartWithoutDelirium` ที่เช็ก `IsRagdoll()` (`false` ระหว่าง `PreInterpolate`) และ fallback `local.y > 1.48f` ซึ่งพลาดทั้งท่านอนและสกิน `scale < 1.0` → ยิงหัวถูกตีเป็นขา (`Part 2/5`)
+  2. `Patch_Actor_Damage.Prefix` บีบดาเมจด้วย `targetFloor = Blood% * maxHealth` (`= 100%` เมื่อชิ้นส่วนยังไม่พัง) ทำให้ลด HP เหลือ `0f` ทั้งที่แสดง hitmarker/เลือด และไม่มีเพดาน `CumulativeRawDamage` (6 ชิ้นส่วนรวมกันรับได้ ~285 HP)
+  3. `Patch_Actor_Damage.Postfix` เข้า `MarkDead()` ทันทีที่ `Outcome.Lethal == true` โดยไม่เช็กว่า `Actor.dead` ของเกมเป็น `true` แล้วหรือยัง → เกิด Fake-Death (`DeadSimulating`/`DeadFrozen` แต่ `Actor.dead == false`) แล้ว `TickMapWideHealthStates` ปลุกศพที่ `DeadFrozen` กลับขึ้นมาจากพื้น
+- **วิธีแก้ & บทเรียน:**
+  - ดัก `Hitbox.ProjectileHit` ด้วย `Patch_Hitbox_ProjectileHit` เพื่อดู Hitbox หัวจริง (`!heightBasedMultiplier && multiplier > 1.01f`, bone `Head`, ชื่อ `head/neck/skull/helmet`) + ตรวจระยะ 3D จาก `Head (part 12)` (`<= 0.21f * scale`) และแก้ `EstimatePartWithoutDelirium` ให้ใช้ `state != Animate` กับความสูงตามสัดส่วนจริง
+  - เพิ่ม `CumulativeRawDamage` + Mild Trauma Blood Drain ใน `BodyHealthState.ApplyHit` เพื่อไม่ให้ `targetFloor` กดดาเมจเป็น `0` และตายแน่นอนเมื่อรับดาเมจสะสมถึงเกณฑ์
+  - บังคับ Invariant: **ห้ามเข้า `MarkDead()`/`DeadSimulating` ถ้า `!Actor.dead` (ยกเว้น Lockstep Sync)**, ถ้า `Outcome.Lethal` ให้ปิดงานฆ่าใน `Actor.Die` ทันทีใน Postfix (หากไม่ได้ติด `hasHeroArmor`/`isInvulnerable`) พร้อม Safety Net ใน `TickMapWideHealthStates` และ `UpdateLogic`
+  - **หลักคิด:** *"ตัวเลข HP รวมทุกชิ้นส่วนต้องมีเพดานตายสะสม และห้ามเข้าสถานะศพใน Mod จนกว่าเกมต้นฉบับจะยืนยัน `Actor.dead == true` จริง"*
 
 ---
 

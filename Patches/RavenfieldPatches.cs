@@ -29,8 +29,11 @@ namespace DeliriumRavenfield.Patches
             AccessTools.Method(typeof(Actor), "ResetParachuteCountdown");
         private static readonly System.Reflection.MethodInfo ResetCachedVelocityMethod =
             AccessTools.Method(typeof(Actor), "ResetCachedVelocity");
+        private static readonly System.Reflection.MethodInfo ActorDieMethod =
+            AccessTools.Method(typeof(Actor), "Die", new[] { typeof(DamageInfo), typeof(bool) });
         [ThreadStatic] private static Actor damageInProgressActor;
         [ThreadStatic] private static Actor updateMovementInProgressActor;
+        [ThreadStatic] private static Hitbox hitInProgressHitbox;
 
         public static string GetRecentDiagnosticForActor(Actor actor)
         {
@@ -137,6 +140,51 @@ namespace DeliriumRavenfield.Patches
             catch { }
         }
 
+        // 0. Track exact Hitbox collider struck by Projectile.Hit before Hitbox.ProjectileHit invokes Actor.Damage
+        [HarmonyPatch(typeof(Hitbox), nameof(Hitbox.ProjectileHit))]
+        private static class Patch_Hitbox_ProjectileHit
+        {
+            private static void Prefix(Hitbox __instance, out Hitbox __state)
+            {
+                __state = hitInProgressHitbox;
+                hitInProgressHitbox = __instance;
+            }
+
+            private static Exception Finalizer(Exception __exception, Hitbox __state)
+            {
+                hitInProgressHitbox = __state;
+                return __exception;
+            }
+        }
+
+        private static bool IsHeadHitbox(Actor actor, Hitbox hb)
+        {
+            if (actor == null || hb == null || hb.parent != actor)
+                return false;
+            if (!hb.heightBasedMultiplier && hb.multiplier > 1.01f)
+                return true;
+
+            try
+            {
+                if (actor.ragdoll != null)
+                {
+                    Transform ragHead = actor.ragdoll.HumanBoneTransformRagdoll(HumanBodyBones.Head);
+                    if (ragHead != null && (hb.transform == ragHead || hb.transform.IsChildOf(ragHead)))
+                        return true;
+                    Transform animHead = actor.ragdoll.HumanBoneTransformAnimated(HumanBodyBones.Head);
+                    if (animHead != null && (hb.transform == animHead || hb.transform.IsChildOf(animHead)))
+                        return true;
+                }
+            }
+            catch { }
+
+            string n = hb.name ?? "";
+            return n.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("neck", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("skull", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("helmet", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         // 1. Actor.Damage -> locational health override + live stagger, melee/kick, explosion, vehicle ram, fall, or fatal reaction
         [HarmonyPatch(typeof(Actor), nameof(Actor.Damage))]
         private static class Patch_Actor_Damage
@@ -148,6 +196,7 @@ namespace DeliriumRavenfield.Patches
                 public bool WasFallen;
                 public Actor PrevInProgress;
                 public bool UsedLocational;
+                public bool IsSyncedLockstep;
                 public float RawHealthDamage;
                 public BodyHealthState HealthState;
                 public HitOutcome Outcome;
@@ -196,27 +245,43 @@ namespace DeliriumRavenfield.Patches
                 if (hs == null) return;
 
                 Vector3 hitPt = info.point != Vector3.zero ? info.point : __instance.CenterPosition();
+                bool isHeadHit = info.isCriticalHit || IsHeadHitbox(__instance, hitInProgressHitbox);
                 int part;
                 bool isSyncedLockstep = false;
-                if (Plugin.LodManager.TryGetController(__instance, out var existingCtrl) && existingCtrl.IsSimulating && existingCtrl.Agent != IntPtr.Zero)
+                bool hasCtrl = Plugin.LodManager.TryGetController(__instance, out var existingCtrl);
+                if (hasCtrl && existingCtrl.IsSimulating && existingCtrl.Agent != IntPtr.Zero)
                 {
                     isSyncedLockstep = existingCtrl.IsSyncLockstepControlled && Plugin.PlayroomSync != null && Plugin.PlayroomSync.IsConnected;
                     Vector3 queryPt = isSyncedLockstep ? (hitPt - existingCtrl.SyncVisualOffset) : hitPt;
-                    part = nm_agent_nearest_part(existingCtrl.Agent, ToNmVec(queryPt));
+                    if (!isHeadHit && existingCtrl.TryGetHeadWorldPosition(out Vector3 headWorldPos, out float agentScale))
+                    {
+                        float headRad = 0.21f * Mathf.Max(agentScale, 0.5f);
+                        if ((hitPt - headWorldPos).sqrMagnitude <= headRad * headRad)
+                            isHeadHit = true;
+                    }
+                    part = isHeadHit ? 12 : nm_agent_nearest_part(existingCtrl.Agent, ToNmVec(queryPt));
                     if (part < 0 || part >= 21) part = 10;
-                    if (info.isCriticalHit) part = 12;
                 }
                 else
                 {
-                    part = BodyHealthState.EstimatePartWithoutDelirium(__instance, hitPt, info.isCriticalHit);
+                    part = isHeadHit ? 12 : BodyHealthState.EstimatePartWithoutDelirium(__instance, hitPt, info.isCriticalHit);
+                }
+                if (isHeadHit)
+                {
+                    info.isCriticalHit = true;
                 }
 
                 BodyZone zone = BodyHealthState.ClassifyZone(__instance, part, hitPt, info.isCriticalHit);
                 Vector3 hitNrm = info.direction.sqrMagnitude > 1e-4f ? -info.direction.normalized : __instance.transform.forward;
                 float rawDmg = Mathf.Max(info.healthDamage, 1f);
+                bool isDowned = __instance.fallenOver ||
+                                (hasCtrl && (existingCtrl.Phase == RagdollPhase.ActiveFallen ||
+                                             existingCtrl.Phase == RagdollPhase.WoundedCrawling ||
+                                             existingCtrl.Phase == RagdollPhase.Surrendering));
 
-                HitOutcome outcome = hs.ApplyHit(zone, part, rawDmg, hitPt, hitNrm, info.sourceActor);
+                HitOutcome outcome = hs.ApplyHit(zone, part, rawDmg, hitPt, hitNrm, info.sourceActor, isDowned);
                 __state.UsedLocational = true;
+                __state.IsSyncedLockstep = isSyncedLockstep;
                 __state.HealthState = hs;
                 __state.Outcome = outcome;
 
@@ -231,7 +296,7 @@ namespace DeliriumRavenfield.Patches
                 else if (outcome.Lethal)
                 {
                     // Ensure Ravenfield cleanly registers kill credit for headshots, heart hits, and chest destruction
-                    info.healthDamage = Mathf.Max(info.healthDamage, __instance.health + 50f);
+                    info.healthDamage = Mathf.Max(info.healthDamage, __instance.health + __instance.maxHealth + 100f);
                     if (outcome.InstantHeadshot)
                         info.isCriticalHit = true;
                 }
@@ -286,7 +351,16 @@ namespace DeliriumRavenfield.Patches
                     DamageInfo rawInfo = info;
                     rawInfo.healthDamage = __state.RawHealthDamage;
 
-                    if (__state.Outcome.Lethal || __instance.dead)
+                    if (__state.Outcome.Lethal && !__instance.dead && !__state.IsSyncedLockstep)
+                    {
+                        if (!__instance.hasHeroArmor && !__instance.isInvulnerable && ActorDieMethod != null)
+                        {
+                            __instance.health = 0f;
+                            try { ActorDieMethod.Invoke(__instance, new object[] { rawInfo, false }); } catch { }
+                        }
+                    }
+
+                    if (__instance.dead || (__state.Outcome.Lethal && __state.IsSyncedLockstep))
                     {
                         var ctrl = Plugin.LodManager.TryAcquireForFallOrDeath(__instance);
                         if (ctrl != null)
@@ -436,6 +510,14 @@ namespace DeliriumRavenfield.Patches
                     {
                         Vector3 safePos = new Vector3(curPos.x, directFloorY, curPos.z);
                         __instance.SetPositionAndRotation(safePos, __instance.transform.rotation);
+                        if (isWoundedStanding && __instance.ragdoll != null && __instance.ragdoll.autoDisableColliders && __instance.ragdoll.animatedColliders != null)
+                        {
+                            for (int ci = 0; ci < __instance.ragdoll.animatedColliders.Length; ci++)
+                            {
+                                var ac = __instance.ragdoll.animatedColliders[ci];
+                                if (ac != null && ac.enabled) ac.enabled = false;
+                            }
+                        }
                         // Re-apply in Patch_Actor_UpdateMovement.Postfix because Actor.UpdateMovement writes
                         // `this.movementPosition = V_5` at IL_2002 right after calling FallOver()!
                         pendingSafeStandPos[__instance] = safePos;

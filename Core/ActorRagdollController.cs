@@ -78,6 +78,18 @@ namespace DeliriumRavenfield.Core
             Phase == RagdollPhase.DeadSimulating ||
             Phase == RagdollPhase.DeadFrozen;
 
+        public bool TryGetHeadWorldPosition(out Vector3 headPos, out float agentScale)
+        {
+            headPos = Vector3.zero;
+            agentScale = scale > 0.1f ? scale : 1f;
+            if (!IsSimulating || Agent == IntPtr.Zero) return false;
+            var arr = new float[3];
+            if (nm_agent_get_part_transform(Agent, 12, arr, null) < 0) return false;
+            headPos = ToUnityVec(arr);
+            if (IsSyncLockstepControlled) headPos += SyncVisualOffset;
+            return true;
+        }
+
         public float DeadElapsed => deadElapsed;
         public bool IsDeadSafeToFreeze =>
             Phase == RagdollPhase.DeadSimulating &&
@@ -1058,7 +1070,7 @@ namespace DeliriumRavenfield.Core
             var shot = WeaponForceNormalizer.NormalizeShot(info, config, ResolveShotFallbackDirection(info, point));
 
             // 1. Instant Headshot Kill -> heavy knee-buckle crumple, NO dying stagger, NO agony!
-            if (outcome.InstantHeadshot || outcome.Condition == WoundedCondition.DeadHeadshot)
+            if ((outcome.InstantHeadshot || outcome.Condition == WoundedCondition.DeadHeadshot) && (Actor.dead || IsSyncLockstepControlled))
             {
                 if (!EnsureTakenOver(startBalanced: false, alreadyFallen: true)) return;
                 ClearPartialKeyframe();
@@ -1080,7 +1092,7 @@ namespace DeliriumRavenfield.Core
             }
 
             // 2. Fatal Left-Chest (Heart) or Ruined Chest -> DyingStagger if standing, immediate collapse if down
-            if (outcome.Lethal || Actor.dead)
+            if (Actor.dead || (outcome.Lethal && IsSyncLockstepControlled))
             {
                 bool wantDyingStagger = outcome.EnterDyingStagger && config.EnableDyingStagger.Value && wasStandingBeforeShot;
                 if (!EnsureTakenOver(startBalanced: wantDyingStagger, alreadyFallen: !wantDyingStagger)) return;
@@ -2358,6 +2370,15 @@ namespace DeliriumRavenfield.Core
                 MarkDead();
                 GoFullyLimp();
                 deadRelaxed = true;
+            }
+            if (IsDeadOrFrozen && !Actor.dead && !IsSyncLockstepControlled)
+            {
+                if (HealthState != null && HealthState.IsDeadByLocational && !Actor.hasHeroArmor && !Actor.isInvulnerable && Plugin.LodManager != null)
+                {
+                    Plugin.LodManager.KillActorFromBleedout(Actor, HealthState);
+                    return;
+                }
+                EnterActiveFallenState();
             }
 
             // Read COM position & velocity for state logic and diagnostics
